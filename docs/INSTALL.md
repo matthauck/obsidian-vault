@@ -6,9 +6,11 @@ touches the iCloud vault until step 9, and even then its files stay.
 
 ## 1. The image and the plugin release
 
-Run the "Release plugin" workflow once from the repo's Actions tab (Run
-workflow on `main`). It publishes release `0.1.0` with `main.js` and
-`manifest.json`, which BRAT and the manual install below use.
+Both publish themselves from `main`. Every push that changes the plugin
+publishes a GitHub release with `main.js` and `manifest.json`
+(`.github/workflows/plugin-release.yml`), bumping the patch version and
+committing that bump back to `main`, so BRAT sees an update. Pull before
+your next local change.
 
 ### The image
 
@@ -206,7 +208,7 @@ remove <name>` revokes one.
 - A device shows "⛔ Sync stopped": run `vaultctl quarantine show <id>`,
   then `accept` or `reject`. `vaultctl resume <device>` only unlocks it.
 - Updating the server: pull the new image and restart. Updating the
-  plugin: bump the version in `manifest.json` and `versions.json`, then run
-  the "Release plugin" workflow in the repo's Actions tab (or push a tag
-  with that version, e.g. `0.1.1`). BRAT picks it up.
+  plugin: push the change to `main`; a release follows and BRAT offers the
+  update. For a bigger jump, set the version in `manifest.json` yourself
+  (e.g. `0.2.0`) and that version is released as is.
 - Restores: see [RESTORE.md](RESTORE.md).
