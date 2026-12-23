@@ -45,7 +45,10 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "vaultd=info,tower_http=warn".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "vaultd=info,tower_http=warn".into()),
+        )
         .init();
     let args = Args::parse();
 
@@ -64,15 +67,25 @@ async fn main() -> Result<()> {
         Err(e) => tracing::warn!(error = %e, "could not prune uploads"),
     }
 
-    let mut cfg = ServerConfig { max_upload_bytes: args.max_upload_mb * 1024 * 1024, ..Default::default() };
+    let mut cfg = ServerConfig {
+        max_upload_bytes: args.max_upload_mb * 1024 * 1024,
+        ..Default::default()
+    };
     if !args.cors_origins.is_empty() {
         cfg.cors_origins = args.cors_origins.clone();
     }
     let state = AppState::new(vault);
 
     if let Some(remote) = args.mirror_remote.clone() {
-        let mcfg = MirrorConfig { remote, ssh_key: args.mirror_ssh_key.clone() };
-        tokio::spawn(mirror_loop(state.clone(), mcfg, Duration::from_secs(args.mirror_delay_secs)));
+        let mcfg = MirrorConfig {
+            remote,
+            ssh_key: args.mirror_ssh_key.clone(),
+        };
+        tokio::spawn(mirror_loop(
+            state.clone(),
+            mcfg,
+            Duration::from_secs(args.mirror_delay_secs),
+        ));
     }
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;

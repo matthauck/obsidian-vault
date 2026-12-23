@@ -120,6 +120,9 @@ pub enum Status {
     Conflict,
     /// The device's version, saved beside the conflicting file.
     ConflictCopy,
+    /// Another device renamed this file; the device's edit was applied at
+    /// the new name, and this path is gone.
+    Moved,
 }
 
 /// What is at a path on the server after the push.

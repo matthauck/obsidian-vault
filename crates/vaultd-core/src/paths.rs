@@ -6,8 +6,8 @@ pub const SERVER_MANAGED: &[&str] = &[".gitattributes"];
 
 /// Extensions stored in git-lfs (compared case-insensitively).
 pub const DEFAULT_LFS_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "pdf", "mp3",
-    "m4a", "wav", "ogg", "flac", "mp4", "mov", "webm", "zip", "gz", "7z",
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "pdf", "mp3", "m4a",
+    "wav", "ogg", "flac", "mp4", "mov", "webm", "zip", "gz", "7z",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +34,10 @@ pub fn validate(path: &str) -> Result<(), PathError> {
     if path.starts_with('/') || path.ends_with('/') {
         return bad("leading or trailing slash");
     }
-    if path.chars().any(|c| c == '\\' || c == '\0' || c == '\n' || c == '\r') {
+    if path
+        .chars()
+        .any(|c| c == '\\' || c == '\0' || c == '\n' || c == '\r')
+    {
         return bad("backslash or control character");
     }
     for part in path.split('/') {
@@ -77,7 +80,8 @@ impl Default for LfsRules {
 
 impl LfsRules {
     pub fn new(exts: impl IntoIterator<Item = String>) -> Self {
-        let mut extensions: Vec<String> = exts.into_iter().map(|e| e.to_ascii_lowercase()).collect();
+        let mut extensions: Vec<String> =
+            exts.into_iter().map(|e| e.to_ascii_lowercase()).collect();
         extensions.sort();
         extensions.dedup();
         Self { extensions }
@@ -102,7 +106,9 @@ impl LfsRules {
                     }
                 })
                 .collect();
-            out.push_str(&format!("*.{pattern} filter=lfs diff=lfs merge=lfs -text\n"));
+            out.push_str(&format!(
+                "*.{pattern} filter=lfs diff=lfs merge=lfs -text\n"
+            ));
         }
         out
     }
@@ -124,12 +130,27 @@ mod tests {
 
     #[test]
     fn validates_paths() {
-        for ok in ["a.md", "Folder/Note.md", ".obsidian/app.json", "a b/c (1).md", "日本/メモ.md"] {
+        for ok in [
+            "a.md",
+            "Folder/Note.md",
+            ".obsidian/app.json",
+            "a b/c (1).md",
+            "日本/メモ.md",
+        ] {
             assert!(validate(ok).is_ok(), "{ok}");
         }
         for bad in [
-            "", "/a.md", "a/", "a//b", "./a", "a/../b", ".git/config", "x/.GIT/y", "a\\b",
-            "a\nb", ".gitattributes",
+            "",
+            "/a.md",
+            "a/",
+            "a//b",
+            "./a",
+            "a/../b",
+            ".git/config",
+            "x/.GIT/y",
+            "a\\b",
+            "a\nb",
+            ".gitattributes",
         ] {
             assert!(validate(bad).is_err(), "{bad:?}");
         }

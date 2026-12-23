@@ -1,0 +1,205 @@
+# Installing
+
+The order follows the plan: server first, then a test vault on the Mac,
+then a test vault on the iPhone, and only then the real vault. Nothing here
+touches the iCloud vault until step 9, and even then its files stay.
+
+## 1. The image
+
+Every push to `main` that touches the server builds
+`ghcr.io/matthauck/obsidian-sync:latest` (amd64) with
+`.github/workflows/docker-publish.yml`, the same way as my other images.
+The package is private, so the NAS uses the same ghcr.io login it already
+has for my other images.
+
+## 2. Run vaultd on the NAS (a test instance first)
+
+On your NAS, make a dataset such as `/srv/vaultd` with
+`data-test/`, `data/` and `secrets/` folders. Add a Custom App with this
+compose (or `docker compose up -d` from a shell):
+
+```yaml
+services:
+  vaultd-test:
+    image: ghcr.io/matthauck/obsidian-sync:latest
+    restart: unless-stopped
+    ports: ["8385:8384"]
+    volumes:
+      - /srv/vaultd/data-test:/data
+      - /srv/vaultd/import:/import:ro
+    environment:
+      TZ: America/Los_Angeles
+```
+
+On first start it creates the repo in `/data`. Check it:
+
+```bash
+docker exec vaultd-test vaultctl status
+curl http://<nas>:8385/healthz   # ok
+```
+
+Keep the port reachable only on the LAN and over your VPN.
+
+## 3. HTTPS
+
+The iPhone needs HTTPS to stream attachments (Obsidian on iOS blocks plain
+HTTP for `fetch`, and its fallback can't handle large files). Two ways:
+
+- **A real certificate (simplest on the phone).** Put Caddy (or the reverse
+  proxy you already run) in front, with a DNS-challenge certificate for a
+  name like `vault.example.com` that resolves to the NAS's LAN address.
+  The name works at home and over the VPN, and nothing needs installing on
+  the phone. With the Cloudflare DNS module:
+
+  ```
+  vault-test.example.com {
+      tls {
+          dns cloudflare {env.CF_API_TOKEN}
+      }
+      reverse_proxy <nas-ip>:8385
+  }
+  ```
+
+- **Your own CA.** Issue a certificate from a private CA and install the CA
+  profile on the iPhone (Settings > General > VPN & Device Management, then
+  Settings > General > About > Certificate Trust Settings).
+
+## 4. Devices
+
+```bash
+docker exec vaultd-test vaultctl device add laptop
+docker exec vaultd-test vaultctl device add iPhone
+```
+
+Each prints a token once. Keep them for steps 6 and 7. `vaultctl device
+remove <name>` revokes one.
+
+## 5. A verified backup of today's vault (on the Mac)
+
+1. In Finder, make sure every file in the iCloud vault is downloaded (turn
+   off Optimize Mac Storage, or right-click the vault folder > Download
+   Now). Then check nothing is still in the cloud:
+   ```bash
+   VAULT="$HOME/Library/Mobile Documents/iCloud~md~obsidian/Documents/Notes"
+   find "$VAULT" -name '*.icloud' | wc -l      # must be 0
+   ```
+2. Copy it out of iCloud with a manifest, and keep this untouched until the
+   migration is done:
+   ```bash
+   B="$HOME/vault-backup-$(date +%F)"
+   rsync -a "$VAULT/" "$B/Notes/"
+   (cd "$B/Notes" && find . -type f -print0 | sort -z | xargs -0 shasum -a 256) > "$B/manifest.txt"
+   tar -C "$B" -czf "$B.tar.gz" Notes manifest.txt
+   ```
+
+## 6. Test on the Mac
+
+1. Import a copy of the backup into the test instance. Copy `$B/Notes` to
+   the NAS (`/srv/vaultd/import/Notes`), then:
+   ```bash
+   docker exec vaultd-test vaultctl import /import/Notes --device import
+   docker exec vaultd-test vaultctl verify /import/Notes
+   ```
+   `verify` must say every file matches (workspace files, `.trash` and
+   the like are skipped on purpose).
+2. In Obsidian on the Mac, create a new empty vault outside iCloud, e.g.
+   `~/Notes-test`.
+3. Install the plugin into it, either way:
+   - **BRAT:** install BRAT from Community plugins, add a GitHub token in
+     BRAT's settings (a fine-grained token with read-only Contents access to
+     `matthauck/obsidian-sync` is enough; BRAT needs one because the repo is
+     private), then "Add beta plugin" with `matthauck/obsidian-sync`.
+   - **By hand:** download `main.js` and `manifest.json` from the latest
+     release into `~/Notes-test/.obsidian/plugins/vaultsync/`, then turn on
+     Vault Sync under Community plugins.
+4. In Vault Sync's settings, set the server URL
+   (`https://vault-test.example.com`), paste the `laptop` token and press
+   Check. The status bar shows "⟳ Syncing", then "✓ Synced", and the vault
+   fills in.
+5. Compare with the manifest (settings-folder files differ by design, so
+   only notes and attachments are compared):
+   ```bash
+   (cd ~/Notes-test && find . -type f ! -path './.obsidian/*' -print0 | sort -z | xargs -0 shasum -a 256) > /tmp/test.txt
+   grep -v '\./\.obsidian/' "$B/manifest.txt" | grep -v '/.trash/\|\.DS_Store' | diff - /tmp/test.txt && echo SAME
+   ```
+6. Use it alongside the real vault for a week. Edit, rename, add images.
+   Each sync is a commit authored "laptop":
+   `docker exec vaultd-test git --git-dir /data/repo.git log --stat -5`.
+
+## 7. Test on the iPhone
+
+1. In Obsidian on the iPhone, create a new vault and leave "Store in
+   iCloud" off, so it lives in On My iPhone.
+2. Install the plugin, either way:
+   - **BRAT,** as on the Mac (Community plugins > BRAT, token, add
+     `matthauck/obsidian-sync`).
+   - **Starter zip:** on the Mac run
+     `scripts/make-starter-vault.sh https://vault-test.example.com NotesTest`,
+     AirDrop `vault-starter.zip` to the phone, unzip it in Files under On My
+     iPhone > Obsidian, and open the `NotesTest` vault. It has the plugin in
+     place with the server URL set; turn off Restricted mode when asked.
+3. Paste the `iPhone` token in Vault Sync's settings and press Check.
+4. Try to break it, then check nothing was lost:
+   - edit the same note on both devices with the phone in airplane mode,
+     then reconnect: you should get a merge, or a conflict copy beside the
+     note;
+   - force-quit Obsidian mid-sync, reopen;
+   - rename a folder on one device while editing a note inside it on the
+     other;
+   - add a 50 MB PDF from the phone;
+   - delete 30 files at once on purpose: the phone should show "⛔ Sync
+     stopped" and `vaultctl quarantine list` should show the push. Try
+     `vaultctl quarantine reject <id>` and watch the files come back.
+
+## 8. The GitHub mirror (optional, recommended)
+
+1. Create an empty private repo for the notes, e.g. `you/notes`.
+2. Make a key on the NAS and add its public half as a deploy key with write
+   access on that repo:
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C vaultd -f /srv/vaultd/secrets/notes_deploy_key
+   ```
+3. Add to vaultd's compose:
+   ```yaml
+       volumes:
+         - /srv/vaultd/secrets:/secrets:ro
+       environment:
+         VAULTD_MIRROR_REMOTE: git@github.com:you/notes.git
+         VAULTD_MIRROR_SSH_KEY: /secrets/notes_deploy_key
+   ```
+   vaultd pushes LFS objects, then `main`, a minute after edits settle.
+   `vaultctl status` shows the last mirror time or error.
+
+## 9. Move the real vault
+
+1. Close Obsidian on every device. Take a fresh backup (step 5).
+2. Start the real instance (same compose as step 2, named `vaultd`, port
+   8384, `data/` instead of `data-test/`, plus the mirror settings), point
+   its HTTPS name (e.g. `vault.example.com`) at it, import the fresh copy
+   and verify, as in step 6.1.
+3. Add the devices again on the real instance (`vaultctl device add`).
+4. Mac: create `~/Notes` as a new empty vault, install the plugin, point it
+   at the real server, let it fill in, compare with the manifest (step 6.5).
+   Remove the iCloud vault from Obsidian's vault list. Its files stay.
+5. iPhone: the same with a new On My iPhone vault. Spot-check notes and
+   images, then remove the iCloud vault from Obsidian's list.
+6. Check: an edit on the phone shows up as a commit authored "iPhone" and
+   on the Mac within a minute.
+7. Point the obsidian-notes skill at `~/Notes`.
+8. After two quiet weeks, archive the old iCloud folder and keep the backup
+   tarball offline.
+
+## Looking after it
+
+- `docker exec vaultd vaultctl status`: last commit, devices, quarantine,
+  mirror.
+- A weekly NAS cron job: `docker exec vaultd vaultctl check` (git fsck
+  plus a hash check of every attachment). It exits non-zero on a problem.
+- Periodic ZFS snapshots of the `vaultd` dataset give you a second copy
+  beside GitHub.
+- A device shows "⛔ Sync stopped": run `vaultctl quarantine show <id>`,
+  then `accept` or `reject`. `vaultctl resume <device>` only unlocks it.
+- Updating the server: pull the new image and restart. Updating the
+  plugin: bump the version in `manifest.json` and `versions.json`, push a
+  tag with that version (e.g. `0.1.1`) and BRAT picks it up.
+- Restores: see [RESTORE.md](RESTORE.md).

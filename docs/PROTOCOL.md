@@ -1,0 +1,111 @@
+# Sync protocol (version 1)
+
+vaultd owns a bare git repo; every push from a device becomes one commit on
+`main`. Devices never run git. They keep a small state file: the server
+commit they last synced to, and for each file the git blob id they last saw
+there (the file's *base*) plus the sha256 of the matching local content.
+
+All endpoints are under `/api/v1` and need `Authorization: Bearer <device
+token>`. Types are in `crates/vaultd-core/src/protocol.rs` (Rust) and
+`plugin/src/core/protocol.ts` (TypeScript). Errors are
+`{"error": "<code>", "message": "..."}`.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /hello` | Protocol version, server id, head, whether this device is stopped or must start over |
+| `GET /changes?since=<commit>` | Files changed since a commit (rename-free diff). No `since`, or an unknown one, gives a full listing with `"full": true` |
+| `GET /blob/<oid>` | A file's bytes by git blob id |
+| `GET /lfs/<sha256>` | An attachment's bytes from LFS (streamed) |
+| `POST /missing` | Which of these sha256s the server still needs uploaded |
+| `PUT /upload/<sha256>` | Upload a file body; rejected unless it hashes to the name |
+| `POST /push` | Apply a list of upserts, deletes and renames, each with its base |
+| `GET /healthz` | No auth; `ok` |
+
+## One sync
+
+1. **Hello.** Stop if the protocol differs or the device is stopped. If the
+   server id changed or the server asks for a reset, forget local state
+   (nothing is deleted; identical files are adopted, different ones are sent
+   up and become conflict copies).
+2. **Scan.** List local files, hashing only those whose size or mtime moved.
+3. **Pull.** For each remote change: skip it if the device already has that
+   blob or has its own edit or delete pending; otherwise download, check the
+   hash (git blob sha1, or sha256 for LFS), make sure the local file hasn't
+   changed since the scan, and write it.
+4. **Push.** Work out local upserts, deletes and renames (from Obsidian's
+   rename events, or by identical content for folder moves). Upload bodies
+   the server lacks, then push. The response says, per path, what is on the
+   server now and whether that is exactly what the device sent (`accepted`).
+   For anything not accepted, the device downloads the server's version,
+   again only if the local file hasn't changed since the scan.
+5. **Pull again** from the commit before the push, to pick up anything
+   another device pushed in between.
+
+The plugin runs this on open, on returning to the app, 5 seconds after an
+edit, and every 60 seconds while Obsidian is open.
+
+## What happens to each file
+
+| Situation | Result | Status |
+| --- | --- | --- |
+| Server still has the device's base | The change applies | `applied` |
+| Server already has the same content | Nothing to do | `unchanged` |
+| Same note, different parts | Three-way merge (`git merge-file`) against the base | `merged` |
+| Both only added text at the end (daily notes) | Base, then the server's addition, then the device's | `merged` |
+| Same lines changed | Server's version stays; the device's is saved as `Name (conflict <device> <yyyy-mm-dd hhmm>).md` | `conflict` + `conflict_copy` |
+| Both created the same new path | As above (no merge without a common base) | `conflict` |
+| Attachment or other binary changed on both | No merge; both kept as above | `conflict` |
+| Edited here, deleted elsewhere | The edit wins; the file comes back | `applied` |
+| Deleted here, edited elsewhere | The edit stays; the device downloads it again | `kept` |
+| Renamed here, edited elsewhere | The edit is merged into the file at its new name | `merged` |
+| Edited here, renamed (unchanged) elsewhere first | The edit is applied at the new name; old path is reported gone | `moved` |
+
+No conflict markers are ever written into a note, and every push is a
+commit, so any merge can be undone from history.
+
+## Guards
+
+A push is **quarantined** (committed to `refs/quarantine/<id>`, `main`
+untouched, device stopped with HTTP 423 until reviewed) when it would:
+
+- delete more than 20 files, or at least 5 files that are more than 5% of
+  the vault (`VAULTD_MAX_DELETES`, `VAULTD_MAX_DELETE_FRACTION`), or
+- empty a note that had content.
+
+`vaultctl quarantine accept <id>` applies it. `reject <id>` drops it (the
+commit stays at `refs/rejected/<id>`) and tells the device to start over, so
+it gets its files back.
+
+The plugin also refuses a full listing that would remove more than 20 local
+files, and never overwrites a file that changed since the scan.
+
+## Storage
+
+- Notes and settings are ordinary git blobs.
+- Attachments (png, jpg, jpeg, gif, webp, heic, heif, tif, tiff, bmp, pdf,
+  mp3, m4a, wav, ogg, flac, mp4, mov, webm, zip, gz, 7z; any case) are
+  stored as git-lfs pointers, with objects in `repo.git/lfs/objects`, where
+  `git lfs push` finds them. `.gitattributes` in the repo is written by the
+  server and never synced to devices, so a GitHub clone with git-lfs gets the
+  real files.
+- Commits are authored by the device name. The message lists every path
+  (`A` added, `M` changed, `D` deleted, `R` renamed, `C` conflict copy,
+  `K` kept over a delete, `F` an edit that followed a rename).
+
+## Not synced
+
+Hidden files and folders except the settings folder; `workspace*.json` and
+`cache` in the settings folder; the plugin's own folder (it holds the
+device token and state); `.trash`; `.DS_Store`; iCloud placeholders; plus
+anything in the plugin's "Leave out" setting.
+
+## Known limits
+
+- Paths are compared exactly. Two devices creating `Note.md` and `note.md`
+  would collide on a case-insensitive phone or Mac. Rare in practice.
+- The file listing is read in full on every sync (sizes and mtimes only;
+  contents are hashed only when they change), which is fine for tens of
+  thousands of files.
+- Large files are read into memory to upload and hash. Fine for the
+  hundreds-of-MB range on a Mac; on an iPhone keep single attachments
+  under a few hundred MB.

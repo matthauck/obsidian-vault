@@ -63,7 +63,10 @@ pub fn plan_delete(cur: Blob, base: &str) -> DeletePlan {
 pub enum RenamePlan {
     /// Remove `from` (if present) and resolve `to` as an upsert with the
     /// given current/base blobs.
-    Move { to_cur_is_from: bool, base_for_to: Option<String> },
+    Move {
+        to_cur_is_from: bool,
+        base_for_to: Option<String>,
+    },
     /// `from` changed on the server and `to` is already taken: leave `from`
     /// alone (so its edit is not lost) and resolve `to` as a new file.
     KeepFromAndCreate,
@@ -76,8 +79,14 @@ pub fn plan_rename(cur_from: Blob, cur_to: Blob, base: &str) -> RenamePlan {
         // Nobody else touched the old path (or it is already gone): a plain
         // move. The new path is resolved as a new file, so a name collision
         // with another device's new file becomes a conflict copy.
-        None => RenamePlan::Move { to_cur_is_from: false, base_for_to: None },
-        Some(c) if c == base => RenamePlan::Move { to_cur_is_from: false, base_for_to: None },
+        None => RenamePlan::Move {
+            to_cur_is_from: false,
+            base_for_to: None,
+        },
+        Some(c) if c == base => RenamePlan::Move {
+            to_cur_is_from: false,
+            base_for_to: None,
+        },
         // Edited on the server, renamed (maybe also edited) on the device:
         // the edit follows the file to its new name via a three-way merge.
         Some(_) if cur_to.is_none() => RenamePlan::Move {
@@ -122,16 +131,28 @@ mod tests {
     fn rename_table() {
         assert_eq!(
             plan_rename(Some("b"), None, "b"),
-            RenamePlan::Move { to_cur_is_from: false, base_for_to: None }
+            RenamePlan::Move {
+                to_cur_is_from: false,
+                base_for_to: None
+            }
         );
         assert_eq!(
             plan_rename(Some("x"), None, "b"),
-            RenamePlan::Move { to_cur_is_from: true, base_for_to: Some("b".into()) }
+            RenamePlan::Move {
+                to_cur_is_from: true,
+                base_for_to: Some("b".into())
+            }
         );
-        assert_eq!(plan_rename(Some("x"), Some("y"), "b"), RenamePlan::KeepFromAndCreate);
+        assert_eq!(
+            plan_rename(Some("x"), Some("y"), "b"),
+            RenamePlan::KeepFromAndCreate
+        );
         assert_eq!(
             plan_rename(None, None, "b"),
-            RenamePlan::Move { to_cur_is_from: false, base_for_to: None }
+            RenamePlan::Move {
+                to_cur_is_from: false,
+                base_for_to: None
+            }
         );
     }
 }

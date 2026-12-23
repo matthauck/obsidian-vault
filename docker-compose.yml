@@ -1,0 +1,17 @@
+# vaultd on the NAS. Put it behind HTTPS (see docs/INSTALL.md) and keep the
+# port on your LAN/VPN only.
+services:
+  vaultd:
+    image: ghcr.io/matthauck/obsidian-sync:latest
+    restart: unless-stopped
+    ports:
+      - "8384:8384"
+    volumes:
+      # The vault's git repo, uploads and device list. Back this up.
+      - ./data:/data
+      # Deploy key for the GitHub mirror (optional, read-only mount).
+      - ./secrets:/secrets:ro
+    environment:
+      TZ: America/Los_Angeles  # conflict file names use local time
+      # VAULTD_MIRROR_REMOTE: git@github.com:you/notes.git
+      # VAULTD_MIRROR_SSH_KEY: /secrets/notes_deploy_key

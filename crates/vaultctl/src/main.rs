@@ -62,20 +62,30 @@ enum Cmd {
 #[derive(Subcommand)]
 enum DeviceCmd {
     /// Add a device and print its token (shown once).
-    Add { name: String },
+    Add {
+        name: String,
+    },
     List,
-    Remove { name: String },
+    Remove {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum QuarantineCmd {
     List,
     /// Show what a quarantined push would change.
-    Show { id: String },
+    Show {
+        id: String,
+    },
     /// Apply it to main after all.
-    Accept { id: String },
+    Accept {
+        id: String,
+    },
     /// Drop it. The device is told to start over and gets its files back.
-    Reject { id: String },
+    Reject {
+        id: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -158,7 +168,10 @@ fn skip(rel: &str) -> bool {
     }
     matches!(
         rel,
-        ".obsidian/workspace.json" | ".obsidian/workspace-mobile.json" | ".obsidian/workspaces.json" | ".obsidian/cache"
+        ".obsidian/workspace.json"
+            | ".obsidian/workspace-mobile.json"
+            | ".obsidian/workspaces.json"
+            | ".obsidian/cache"
     ) || rel == ".obsidian/plugins/vaultsync"
         || rel.starts_with(".obsidian/plugins/vaultsync/")
 }
@@ -170,17 +183,32 @@ fn import(vault: &Vault, folder: &Path, device: &str) -> Result<()> {
     for (rel, path) in &files {
         paths::validate(rel).map_err(|e| anyhow::anyhow!(e.0))?;
         let (sha256, size) = vault.stage_upload_file(path)?;
-        changes.push(PushChange::Upsert { path: rel.clone(), base: tree.get(rel).map(|e| e.oid.clone()), sha256, size });
+        changes.push(PushChange::Upsert {
+            path: rel.clone(),
+            base: tree.get(rel).map(|e| e.oid.clone()),
+            sha256,
+            size,
+        });
     }
     let req = PushRequest {
         protocol: PROTOCOL_VERSION,
         changes,
-        message: Some(format!("Import {} files from {}", files.len(), folder.display())),
+        message: Some(format!(
+            "Import {} files from {}",
+            files.len(),
+            folder.display()
+        )),
     };
     let _lock = vault.lock()?;
-    let resp = vault.apply(device, &req, true).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let resp = vault
+        .apply(device, &req, true)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let lfs = resp.results.iter().filter(|r| r.lfs.is_some()).count();
-    println!("Imported {} files ({lfs} in LFS). Head is now {}.", files.len(), resp.head.unwrap_or_default());
+    println!(
+        "Imported {} files ({lfs} in LFS). Head is now {}.",
+        files.len(),
+        resp.head.unwrap_or_default()
+    );
     println!("Run `vaultctl verify {}` to compare.", folder.display());
     Ok(())
 }
@@ -237,7 +265,8 @@ fn device(data: &Path, cmd: DeviceCmd) -> Result<()> {
         }
         DeviceCmd::List => {
             for d in &reg.devices {
-                let st: store::DeviceState = store::read_json(&layout.device_state(&d.name))?.unwrap_or_default();
+                let st: store::DeviceState =
+                    store::read_json(&layout.device_state(&d.name))?.unwrap_or_default();
                 println!(
                     "{:<16} last seen {:<26} last push {}",
                     d.name,
@@ -266,8 +295,12 @@ fn status(vault: &Vault) -> Result<()> {
     println!("Files: {}", vault.tree()?.len());
     println!("\nDevices:");
     for d in Registry::load(layout)?.devices {
-        let st: store::DeviceState = store::read_json(&layout.device_state(&d.name))?.unwrap_or_default();
-        let stopped = vault.stopped_reason(&d.name).map(|r| format!("  STOPPED: {r}")).unwrap_or_default();
+        let st: store::DeviceState =
+            store::read_json(&layout.device_state(&d.name))?.unwrap_or_default();
+        let stopped = vault
+            .stopped_reason(&d.name)
+            .map(|r| format!("  STOPPED: {r}"))
+            .unwrap_or_default();
         println!(
             "  {:<16} last seen {}, last push {}{stopped}",
             d.name,
@@ -284,7 +317,10 @@ fn status(vault: &Vault) -> Result<()> {
     match m {
         None => println!("\nMirror: not run yet (or not configured)"),
         Some(m) => {
-            println!("\nMirror: last ok {}", m.last_ok.unwrap_or_else(|| "never".into()));
+            println!(
+                "\nMirror: last ok {}",
+                m.last_ok.unwrap_or_else(|| "never".into())
+            );
             if let Some(e) = m.last_error {
                 println!("  last error: {e}");
             }
@@ -306,7 +342,10 @@ fn quarantine(vault: &Vault, cmd: QuarantineCmd) -> Result<()> {
         }
         QuarantineCmd::Show { id } => {
             let r = vault.quarantine_record(&id)?;
-            println!("{} from {} at {}\nReason: {}\n", r.id, r.device, r.created, r.reason);
+            println!(
+                "{} from {} at {}\nReason: {}\n",
+                r.id, r.device, r.created, r.reason
+            );
             for c in &r.request.changes {
                 match c {
                     PushChange::Upsert { path, base, .. } => {
@@ -317,16 +356,26 @@ fn quarantine(vault: &Vault, cmd: QuarantineCmd) -> Result<()> {
                 }
             }
             if let Some(c) = &r.commit {
-                println!("\nFull diff: git --git-dir {} show --stat {c}", vault.layout.repo().display());
+                println!(
+                    "\nFull diff: git --git-dir {} show --stat {c}",
+                    vault.layout.repo().display()
+                );
             }
         }
         QuarantineCmd::Accept { id } => {
-            let resp = vault.accept_quarantine(&id).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            println!("Applied. Head is now {}. The device can sync again.", resp.head.unwrap_or_default());
+            let resp = vault
+                .accept_quarantine(&id)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            println!(
+                "Applied. Head is now {}. The device can sync again.",
+                resp.head.unwrap_or_default()
+            );
         }
         QuarantineCmd::Reject { id } => {
             vault.reject_quarantine(&id)?;
-            println!("Rejected. The device will start over on its next sync and get its files back.");
+            println!(
+                "Rejected. The device will start over on its next sync and get its files back."
+            );
         }
     }
     Ok(())

@@ -1,0 +1,61 @@
+// Wire types. Mirror of crates/vaultd-core/src/protocol.rs; see
+// docs/PROTOCOL.md. Keep the two in step and bump PROTOCOL_VERSION on any
+// incompatible change.
+
+export const PROTOCOL_VERSION = 1;
+
+export interface Hello {
+  protocol: number;
+  server_version: string;
+  server_id: string;
+  device: string;
+  head: string | null;
+  stopped: string | null;
+  reset: boolean;
+}
+
+export interface LfsRef {
+  oid: string;
+  size: number;
+}
+
+export type RemoteChange =
+  | { op: "upsert"; path: string; blob: string; size: number; lfs?: LfsRef }
+  | { op: "delete"; path: string };
+
+export interface ChangesResponse {
+  head: string | null;
+  full: boolean;
+  changes: RemoteChange[];
+}
+
+export type PushChange =
+  | { op: "upsert"; path: string; base: string | null; sha256: string; size: number }
+  | { op: "delete"; path: string; base: string }
+  | { op: "rename"; from: string; path: string; base: string; sha256: string; size: number };
+
+export interface PushRequest {
+  protocol: number;
+  changes: PushChange[];
+  message?: string;
+}
+
+export type Status = "applied" | "unchanged" | "merged" | "kept" | "conflict" | "conflict_copy" | "moved";
+
+export interface PushResult {
+  path: string;
+  status: Status;
+  blob: string | null;
+  lfs?: LfsRef;
+  accepted: boolean;
+}
+
+export interface PushResponse {
+  head: string | null;
+  results: PushResult[];
+}
+
+export interface ErrorBody {
+  error: string;
+  message: string;
+}

@@ -1,0 +1,194 @@
+import { Notice, Plugin, TAbstractFile } from "obsidian";
+import { OfflineError, RetryError, ServerError, StoppedError, SyncEngine, type SyncReport } from "../core/engine";
+import { HttpTransport } from "../core/http";
+import { makeIgnore } from "../core/ignore";
+import type { Hello } from "../core/protocol";
+import { binaryClient, ObsidianFs, PluginStateStore, requestUrlClient } from "./adapter";
+import { DEFAULT_SETTINGS, SettingsTab, type Settings } from "./settings";
+
+type Status = "setup" | "idle" | "syncing" | "synced" | "offline" | "conflict" | "stopped" | "error";
+
+const LABEL: Record<Status, string> = {
+  setup: "⚙ Sync not set up",
+  idle: "○ Sync",
+  syncing: "⟳ Syncing",
+  synced: "✓ Synced",
+  offline: "☁ Offline",
+  conflict: "⚠ Conflict",
+  stopped: "⛔ Sync stopped",
+  error: "⚠ Sync error",
+};
+
+export default class VaultSyncPlugin extends Plugin {
+  settings: Settings = { ...DEFAULT_SETTINGS };
+  private engine: SyncEngine | null = null;
+  private statusEl!: HTMLElement;
+  private running: Promise<void> | null = null;
+  private again = false;
+  private timer: number | null = null;
+  private debounce: number | null = null;
+  /** Paths the engine just wrote, so their vault events don't trigger a sync. */
+  private ourWrites = new Map<string, number>();
+  private stopped = false;
+
+  override async onload() {
+    await this.loadSettings();
+    this.addSettingTab(new SettingsTab(this.app, this));
+    this.statusEl = this.addStatusBarItem();
+    this.statusEl.addClass("mod-clickable");
+    this.statusEl.onClickEvent(() => this.syncNow());
+    this.setStatus(this.configured() ? "idle" : "setup");
+
+    this.addCommand({ id: "sync-now", name: "Sync now", callback: () => this.syncNow() });
+
+    this.app.workspace.onLayoutReady(() => {
+      const onChange = (f: TAbstractFile) => this.onLocalChange(f.path);
+      this.registerEvent(this.app.vault.on("modify", onChange));
+      this.registerEvent(this.app.vault.on("create", onChange));
+      this.registerEvent(this.app.vault.on("delete", onChange));
+      this.registerEvent(
+        this.app.vault.on("rename", (f, oldPath) => {
+          if (this.configured()) this.getEngine().noteRename(oldPath, f.path);
+          this.onLocalChange(f.path);
+        }),
+      );
+      this.registerDomEvent(document, "visibilitychange", () => {
+        if (document.visibilityState === "visible") this.syncNow();
+      });
+      this.registerDomEvent(window, "online", () => this.syncNow());
+      this.restartTimer();
+      this.syncNow();
+    });
+  }
+
+  override onunload() {
+    if (this.timer !== null) window.clearInterval(this.timer);
+    if (this.debounce !== null) window.clearTimeout(this.debounce);
+  }
+
+  async loadSettings() {
+    this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+    this.engine = null; // rebuilt with the new settings on the next sync
+    this.stopped = false;
+    this.restartTimer();
+    this.setStatus(this.configured() ? "idle" : "setup");
+  }
+
+  private configured(): boolean {
+    return !!this.settings.serverUrl && !!this.settings.token;
+  }
+
+  private transport() {
+    const s = this.settings;
+    return new HttpTransport(s.serverUrl, s.token, requestUrlClient, binaryClient(s.serverUrl));
+  }
+
+  async hello(): Promise<Hello> {
+    if (!this.configured()) throw new Error("set the server URL and device token first");
+    return this.transport().hello();
+  }
+
+  async resetSyncState() {
+    await this.getEngine().resetState();
+  }
+
+  private getEngine(): SyncEngine {
+    if (!this.engine) {
+      const s = this.settings;
+      const dir = `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+      this.engine = new SyncEngine(new ObsidianFs(this.app, s.syncConfigDir), this.transport(), new PluginStateStore(this.app, dir), {
+        isIgnored: makeIgnore(this.app.vault.configDir, s.extraIgnore.split("\n")),
+        log: (m) => console.log(`[vaultsync] ${m}`),
+        onLocalWrite: (p) => this.ourWrites.set(p, Date.now()),
+      });
+    }
+    return this.engine;
+  }
+
+  private restartTimer() {
+    if (this.timer !== null) window.clearInterval(this.timer);
+    this.timer = window.setInterval(() => this.syncNow(), Math.max(10, this.settings.intervalSec) * 1000);
+    this.registerInterval(this.timer);
+  }
+
+  private onLocalChange(path: string) {
+    const t = this.ourWrites.get(path);
+    if (t !== undefined && Date.now() - t < 5000) return;
+    if (this.debounce !== null) window.clearTimeout(this.debounce);
+    this.debounce = window.setTimeout(() => this.syncNow(), this.settings.debounceSec * 1000);
+  }
+
+  private setStatus(status: Status, detail?: string) {
+    this.statusEl.setText(LABEL[status]);
+    this.statusEl.setAttr("aria-label", detail ?? LABEL[status]);
+    this.statusEl.setAttr("data-tooltip-position", "top");
+  }
+
+  /** Runs a sync, or queues one more if a sync is already running. */
+  syncNow() {
+    if (!this.configured()) return this.setStatus("setup");
+    if (this.running) {
+      this.again = true;
+      return;
+    }
+    this.running = this.runOnce().finally(() => {
+      this.running = null;
+      for (const [p, t] of this.ourWrites) if (Date.now() - t > 10000) this.ourWrites.delete(p);
+      if (this.again) {
+        this.again = false;
+        this.syncNow();
+      }
+    });
+  }
+
+  private async runOnce() {
+    this.setStatus("syncing");
+    try {
+      const report = await this.getEngine().sync();
+      this.stopped = false;
+      this.afterSync(report);
+    } catch (e) {
+      this.onError(e);
+    }
+  }
+
+  private afterSync(r: SyncReport) {
+    const time = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (r.conflicts.length) {
+      this.setStatus("conflict", `Synced ${time}. Conflict copies: ${r.conflicts.join(", ")}`);
+      new Notice(
+        `Vault Sync: ${r.conflicts.length === 1 ? "a note was" : `${r.conflicts.length} notes were`} changed on two devices. ` +
+          `Both versions are kept:\n${r.conflicts.join("\n")}`,
+        15000,
+      );
+    } else {
+      this.setStatus("synced", `Synced ${time}`);
+    }
+  }
+
+  private onError(e: unknown) {
+    const msg = (e as Error)?.message ?? String(e);
+    if (e instanceof OfflineError) return this.setStatus("offline", "Can't reach the server; edits wait here and sync later.");
+    if (e instanceof RetryError) {
+      this.setStatus("syncing", msg);
+      this.again = true;
+      return;
+    }
+    if (e instanceof StoppedError || (e instanceof ServerError && e.status === 423)) {
+      this.setStatus("stopped", msg);
+      if (!this.stopped) new Notice(`Vault Sync stopped: ${msg}`, 0);
+      this.stopped = true;
+      return;
+    }
+    if (e instanceof ServerError && e.status === 401) {
+      this.setStatus("error", "The server doesn't know this device token.");
+      return;
+    }
+    console.error("[vaultsync]", e);
+    this.setStatus("error", msg);
+  }
+}

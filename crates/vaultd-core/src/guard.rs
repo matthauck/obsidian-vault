@@ -14,7 +14,11 @@ pub struct GuardConfig {
 
 impl Default for GuardConfig {
     fn default() -> Self {
-        Self { max_deletes: 20, max_delete_fraction: 0.05, fraction_min_deletes: 5 }
+        Self {
+            max_deletes: 20,
+            max_delete_fraction: 0.05,
+            fraction_min_deletes: 5,
+        }
     }
 }
 
@@ -31,7 +35,11 @@ impl std::fmt::Display for Trip {
                 write!(f, "push would delete {deletes} of {total} files")
             }
             Trip::Truncation { paths } => {
-                write!(f, "push would empty notes that had content: {}", paths.join(", "))
+                write!(
+                    f,
+                    "push would empty notes that had content: {}",
+                    paths.join(", ")
+                )
             }
         }
     }
@@ -39,7 +47,12 @@ impl std::fmt::Display for Trip {
 
 /// `total`: files on the server before the push. `deletes`: files the push
 /// would remove. `truncated`: notes the push would empty.
-pub fn check(cfg: &GuardConfig, total: usize, deletes: usize, truncated: Vec<String>) -> Option<Trip> {
+pub fn check(
+    cfg: &GuardConfig,
+    total: usize,
+    deletes: usize,
+    truncated: Vec<String>,
+) -> Option<Trip> {
     let over_count = deletes > cfg.max_deletes;
     let over_fraction = deletes >= cfg.fraction_min_deletes
         && total > 0

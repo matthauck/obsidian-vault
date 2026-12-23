@@ -4,15 +4,30 @@
 pub fn sanitize_device(device: &str) -> String {
     let s: String = device
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '-' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let s = s.trim().to_string();
-    if s.is_empty() { "device".into() } else { s }
+    if s.is_empty() {
+        "device".into()
+    } else {
+        s
+    }
 }
 
 /// Name for the device's copy of a conflicting file. `stamp` is a local
 /// time like `2026-12-23 1410`. `taken` says whether a path already exists.
-pub fn conflict_path(path: &str, device: &str, stamp: &str, taken: impl Fn(&str) -> bool) -> String {
+pub fn conflict_path(
+    path: &str,
+    device: &str,
+    stamp: &str,
+    taken: impl Fn(&str) -> bool,
+) -> String {
     let (dir, name) = match path.rsplit_once('/') {
         Some((d, n)) => (Some(d), n),
         None => (None, path),
@@ -23,7 +38,11 @@ pub fn conflict_path(path: &str, device: &str, stamp: &str, taken: impl Fn(&str)
     };
     let device = sanitize_device(device);
     let build = |n: usize| {
-        let suffix = if n == 1 { String::new() } else { format!(" {n}") };
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!(" {n}")
+        };
         let file = match ext {
             Some(e) => format!("{stem} (conflict {device} {stamp}{suffix}).{e}"),
             None => format!("{stem} (conflict {device} {stamp}{suffix})"),
@@ -55,10 +74,19 @@ mod tests {
             conflict_path("Daily/2026-12-23.md", "iPhone", "2026-12-23 1410", none),
             "Daily/2026-12-23 (conflict iPhone 2026-12-23 1410).md"
         );
-        assert_eq!(conflict_path("README", "Mac/1", "t", none), "README (conflict Mac-1 t)");
-        assert_eq!(conflict_path(".hidden", "d", "t", none), ".hidden (conflict d t)");
+        assert_eq!(
+            conflict_path("README", "Mac/1", "t", none),
+            "README (conflict Mac-1 t)"
+        );
+        assert_eq!(
+            conflict_path(".hidden", "d", "t", none),
+            ".hidden (conflict d t)"
+        );
         let taken = |p: &str| p == "a (conflict d t).md";
-        assert_eq!(conflict_path("a.md", "d", "t", taken), "a (conflict d t 2).md");
+        assert_eq!(
+            conflict_path("a.md", "d", "t", taken),
+            "a (conflict d t 2).md"
+        );
     }
 
     proptest! {

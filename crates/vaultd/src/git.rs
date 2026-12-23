@@ -58,7 +58,11 @@ impl Git {
 
     fn run(&self, mut cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
         let desc = format!("{cmd:?}");
-        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        cmd.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().with_context(|| format!("spawning {desc}"))?;
         if let Some(input) = stdin {
@@ -67,7 +71,9 @@ impl Git {
             // Write on a thread so a large input can't deadlock against stdout.
             let writer = std::thread::spawn(move || si.write_all(&input));
             let out = child.wait_with_output()?;
-            writer.join().map_err(|_| anyhow!("stdin writer panicked"))??;
+            writer
+                .join()
+                .map_err(|_| anyhow!("stdin writer panicked"))??;
             Ok(out)
         } else {
             Ok(child.wait_with_output()?)
@@ -78,7 +84,10 @@ impl Git {
         let desc = format!("{cmd:?}");
         let out = self.run(cmd, stdin)?;
         if !out.status.success() {
-            bail!("{desc} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            bail!(
+                "{desc} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
         Ok(out.stdout)
     }
@@ -89,7 +98,8 @@ impl Git {
 
     pub fn init_bare(&self) -> Result<()> {
         let mut c = Command::new("git");
-        c.args(["init", "--bare", "--quiet", "-b", "main"]).arg(&self.dir);
+        c.args(["init", "--bare", "--quiet", "-b", "main"])
+            .arg(&self.dir);
         self.ok(c, None)?;
         for (k, v) in [
             ("core.logAllRefUpdates", "always"),
@@ -109,7 +119,8 @@ impl Git {
 
     pub fn resolve(&self, rev: &str) -> Result<Option<String>> {
         let mut c = self.cmd();
-        c.args(["rev-parse", "--verify", "--quiet"]).arg(format!("{rev}^{{commit}}"));
+        c.args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{rev}^{{commit}}"));
         let out = self.run(c, None)?;
         if out.status.success() {
             Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()))
@@ -129,19 +140,26 @@ impl Git {
         match out.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => bail!("merge-base failed: {}", String::from_utf8_lossy(&out.stderr)),
+            _ => bail!(
+                "merge-base failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
         }
     }
 
     pub fn ls_tree(&self, commit: Option<&str>) -> Result<Tree> {
         let mut tree = Tree::new();
-        let Some(commit) = commit else { return Ok(tree) };
+        let Some(commit) = commit else {
+            return Ok(tree);
+        };
         let mut c = self.cmd();
         c.args(["ls-tree", "-r", "-z", "--full-tree", commit]);
         let out = self.ok(c, None)?;
         for rec in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
             let rec = std::str::from_utf8(rec)?;
-            let (meta, path) = rec.split_once('\t').ok_or_else(|| anyhow!("bad ls-tree line"))?;
+            let (meta, path) = rec
+                .split_once('\t')
+                .ok_or_else(|| anyhow!("bad ls-tree line"))?;
             let mut parts = meta.split(' ');
             let (mode, kind, oid) = (parts.next(), parts.next(), parts.next());
             if kind != Some("blob") {
@@ -149,7 +167,10 @@ impl Git {
             }
             tree.insert(
                 path.to_string(),
-                Entry { mode: mode.unwrap_or("100644").to_string(), oid: oid.unwrap_or("").to_string() },
+                Entry {
+                    mode: mode.unwrap_or("100644").to_string(),
+                    oid: oid.unwrap_or("").to_string(),
+                },
             );
         }
         Ok(tree)
@@ -157,7 +178,15 @@ impl Git {
 
     pub fn diff(&self, from: &str, to: &str) -> Result<Vec<DiffEntry>> {
         let mut c = self.cmd();
-        c.args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", from, to]);
+        c.args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--no-commit-id",
+            from,
+            to,
+        ]);
         let out = self.ok(c, None)?;
         let mut items = out.split(|b| *b == 0).filter(|r| !r.is_empty());
         let mut result = Vec::new();
@@ -174,12 +203,25 @@ impl Git {
                 continue; // submodule
             }
             match status.chars().next() {
-                Some('D') => result.push(DiffEntry::Delete { path: path.to_string() }),
-                Some(_) => result.push(DiffEntry::Upsert { path: path.to_string(), oid: new_oid.to_string() }),
+                Some('D') => result.push(DiffEntry::Delete {
+                    path: path.to_string(),
+                }),
+                Some(_) => result.push(DiffEntry::Upsert {
+                    path: path.to_string(),
+                    oid: new_oid.to_string(),
+                }),
                 None => bail!("bad diff-tree status"),
             }
         }
         Ok(result)
+    }
+
+    /// The last commit on main that touched `path`.
+    pub fn last_commit_touching(&self, path: &str) -> Result<Option<String>> {
+        let mut c = self.cmd();
+        c.args(["rev-list", "-1", MAIN_REF, "--", path]);
+        let s = self.ok_str(c, None)?;
+        Ok((!s.is_empty()).then_some(s))
     }
 
     pub fn cat_blob(&self, oid: &str) -> Result<Vec<u8>> {
@@ -203,7 +245,13 @@ impl Git {
         c.args(["cat-file", "--batch-check=%(objectsize)"]);
         let input = oids.iter().map(|o| format!("{o}\n")).collect::<String>();
         let out = String::from_utf8(self.ok(c, Some(input.as_bytes()))?)?;
-        out.lines().map(|l| l.trim().parse::<u64>().with_context(|| format!("blob size {l:?}"))).collect()
+        out.lines()
+            .map(|l| {
+                l.trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("blob size {l:?}"))
+            })
+            .collect()
     }
 
     pub fn hash_bytes(&self, bytes: &[u8]) -> Result<String> {
@@ -222,17 +270,27 @@ impl Git {
     /// `theirs` the device's.
     pub fn merge_file(&self, base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<MergeOutcome> {
         let tmp = tempfile::tempdir()?;
-        let (b, o, t) = (tmp.path().join("base"), tmp.path().join("ours"), tmp.path().join("theirs"));
+        let (b, o, t) = (
+            tmp.path().join("base"),
+            tmp.path().join("ours"),
+            tmp.path().join("theirs"),
+        );
         std::fs::write(&b, base)?;
         std::fs::write(&o, ours)?;
         std::fs::write(&t, theirs)?;
         let mut c = Command::new("git");
-        c.args(["merge-file", "-p", "--quiet"]).arg(&o).arg(&b).arg(&t);
+        c.args(["merge-file", "-p", "--quiet"])
+            .arg(&o)
+            .arg(&b)
+            .arg(&t);
         let out = self.run(c, None)?;
         match out.status.code() {
             Some(0) => Ok(MergeOutcome::Clean(out.stdout)),
             Some(n) if n > 0 && n < 128 => Ok(MergeOutcome::Conflict),
-            _ => bail!("git merge-file failed: {}", String::from_utf8_lossy(&out.stderr)),
+            _ => bail!(
+                "git merge-file failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
         }
     }
 
@@ -299,7 +357,14 @@ impl Git {
     /// Moves `refname` from `old` (None = must not exist) to `new`.
     pub fn update_ref(&self, refname: &str, new: &str, old: Option<&str>) -> Result<()> {
         let mut c = self.cmd();
-        c.args(["update-ref", "-m", "vaultd", refname, new, old.unwrap_or(ZERO_OID)]);
+        c.args([
+            "update-ref",
+            "-m",
+            "vaultd",
+            refname,
+            new,
+            old.unwrap_or(ZERO_OID),
+        ]);
         self.ok(c, None).map(|_| ())
     }
 
@@ -319,7 +384,11 @@ impl Git {
         let mut c = self.cmd();
         c.args(["fsck", "--full", "--no-progress"]);
         let out = self.run(c, None)?;
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         if !out.status.success() {
             bail!("git fsck failed:\n{text}");
         }

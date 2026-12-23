@@ -37,7 +37,11 @@ fn run(vault: &Vault, cfg: &MirrorConfig, args: &[&str]) -> Result<String> {
     c.args(args);
     cfg.apply_env(vault, &mut c);
     let out = c.output()?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     if !out.status.success() {
         bail!("git {} failed: {}", args.join(" "), text.trim());
     }
@@ -64,7 +68,16 @@ pub fn push(vault: &Vault, cfg: &MirrorConfig) -> Result<()> {
         if head.is_some() {
             // Objects first, so the mirror never has a pointer without its file.
             run(vault, cfg, &["lfs", "push", REMOTE_NAME, "main"])?;
-            run(vault, cfg, &["push", "--quiet", REMOTE_NAME, "refs/heads/main:refs/heads/main"])?;
+            run(
+                vault,
+                cfg,
+                &[
+                    "push",
+                    "--quiet",
+                    REMOTE_NAME,
+                    "refs/heads/main:refs/heads/main",
+                ],
+            )?;
         }
         Ok(())
     })();

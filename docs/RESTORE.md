@@ -1,0 +1,56 @@
+# Restoring
+
+Every sync is a commit, so history is the first place to look.
+
+## An older version of one note
+
+From any clone of the mirror (on the Mac: `git clone git@github.com:you/notes.git`,
+with git-lfs installed):
+
+```bash
+git log --follow --stat -- "Daily/2026-12-23.md"
+git show <commit>:"Daily/2026-12-23.md" > /tmp/old.md
+```
+
+Paste what you need back into the note in Obsidian; it syncs like any edit.
+
+Or on the NAS:
+
+```bash
+docker exec vaultd git --git-dir /data/repo.git log --follow --oneline -- "Daily/2026-12-23.md"
+docker exec vaultd git --git-dir /data/repo.git show <commit>:"Daily/2026-12-23.md"
+```
+
+Each device also moves files that a sync removes into the vault's `.trash`
+folder (not synced), so a note deleted on another device is usually still
+there on this one.
+
+## The whole vault at some point in time
+
+```bash
+docker exec vaultd vaultctl export /tmp/restore --rev <commit-or-branch>
+```
+
+writes every file at that commit, with attachments, into an empty folder.
+
+## A quarantined or rejected push
+
+`vaultctl quarantine list` / `show <id>`. A rejected push stays at
+`refs/rejected/<id>`: `git --git-dir /data/repo.git show --stat refs/rejected/<id>`.
+
+## The NAS died
+
+Rebuild the data directory from the GitHub mirror:
+
+```bash
+mkdir -p data && git clone --bare git@github.com:you/notes.git data/repo.git
+git --git-dir data/repo.git lfs fetch --all
+```
+
+Then start vaultd on it and add the devices again. vaultd gives the
+restored repo a new server id, so devices see it and start over safely: identical files are kept
+as they are, and anything that differs is sent up and kept as a conflict copy.
+Nothing is deleted from a device.
+
+If the mirror is gone too, restore the `vaultd` dataset from a ZFS snapshot,
+or import a device's vault folder with `vaultctl import`.

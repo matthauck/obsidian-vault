@@ -36,7 +36,10 @@ impl Layout {
         self.repo().join("lfs").join("objects")
     }
     pub fn lfs_object(&self, oid: &str) -> PathBuf {
-        self.lfs_objects().join(&oid[0..2]).join(&oid[2..4]).join(oid)
+        self.lfs_objects()
+            .join(&oid[0..2])
+            .join(&oid[2..4])
+            .join(oid)
     }
     pub fn uploads(&self) -> PathBuf {
         self.root.join("uploads")
@@ -51,7 +54,10 @@ impl Layout {
         self.root.join("devices.json")
     }
     pub fn device_state(&self, name: &str) -> PathBuf {
-        self.root.join("state").join("devices").join(format!("{}.json", file_key(name)))
+        self.root
+            .join("state")
+            .join("devices")
+            .join(format!("{}.json", file_key(name)))
     }
     pub fn mirror_state(&self) -> PathBuf {
         self.root.join("state").join("mirror.json")
@@ -92,15 +98,27 @@ impl Layout {
 
 /// A device name as a file name.
 pub fn file_key(name: &str) -> String {
-    name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    name.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 pub fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn is_git_oid(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    (s.len() == 40 || s.len() == 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -141,7 +159,9 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
     match std::fs::read(path) {
-        Ok(b) => Ok(Some(serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?)),
+        Ok(b) => Ok(Some(
+            serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?,
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -150,7 +170,10 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>>
 // ---- git-lfs pointers -------------------------------------------------------
 
 pub fn lfs_pointer(r: &LfsRef) -> String {
-    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n", r.oid, r.size)
+    format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+        r.oid, r.size
+    )
 }
 
 pub fn parse_lfs_pointer(bytes: &[u8]) -> Option<LfsRef> {
@@ -159,7 +182,10 @@ pub fn parse_lfs_pointer(bytes: &[u8]) -> Option<LfsRef> {
     }
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
-    if !lines.next()?.starts_with("version https://git-lfs.github.com/spec/") {
+    if !lines
+        .next()?
+        .starts_with("version https://git-lfs.github.com/spec/")
+    {
         return None;
     }
     let (mut oid, mut size) = (None, None);
@@ -206,7 +232,9 @@ impl Registry {
 
     pub fn find_by_token(&self, token: &str) -> Option<&DeviceRecord> {
         let h = sha256_hex(token.as_bytes());
-        self.devices.iter().find(|d| constant_time_eq(d.token_sha256.as_bytes(), h.as_bytes()))
+        self.devices
+            .iter()
+            .find(|d| constant_time_eq(d.token_sha256.as_bytes(), h.as_bytes()))
     }
 
     /// Adds a device and returns its new token.
@@ -215,7 +243,11 @@ impl Registry {
         if name.is_empty() || name.len() > 64 {
             bail!("device name must be 1 to 64 characters");
         }
-        if self.devices.iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
+        if self
+            .devices
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case(name))
+        {
             bail!("a device named {name:?} already exists");
         }
         let token = new_token();
@@ -298,7 +330,10 @@ mod tests {
 
     #[test]
     fn pointer_roundtrip() {
-        let r = LfsRef { oid: "a".repeat(64), size: 12 };
+        let r = LfsRef {
+            oid: "a".repeat(64),
+            size: 12,
+        };
         assert_eq!(parse_lfs_pointer(lfs_pointer(&r).as_bytes()), Some(r));
         assert_eq!(parse_lfs_pointer(b"hello"), None);
     }

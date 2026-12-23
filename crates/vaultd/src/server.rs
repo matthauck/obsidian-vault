@@ -29,7 +29,11 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             // Obsidian desktop, Obsidian mobile (iOS and Android).
-            cors_origins: vec!["app://obsidian.md".into(), "capacitor://localhost".into(), "http://localhost".into()],
+            cors_origins: vec![
+                "app://obsidian.md".into(),
+                "capacitor://localhost".into(),
+                "http://localhost".into(),
+            ],
             max_upload_bytes: 512 * 1024 * 1024,
         }
     }
@@ -45,7 +49,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(vault: Vault) -> Self {
-        Self { vault: Arc::new(vault), committed: Arc::new(Notify::new()), registry: Default::default() }
+        Self {
+            vault: Arc::new(vault),
+            committed: Arc::new(Notify::new()),
+            registry: Default::default(),
+        }
     }
 
     /// Looks a token up, re-reading devices.json when vaultctl changed it.
@@ -70,7 +78,14 @@ impl IntoResponse for ApiError {
         if self.0.is_server_error() {
             tracing::error!(error = %self.2, "request failed");
         }
-        (self.0, Json(ErrorBody { error: self.1.into(), message: self.2 })).into_response()
+        (
+            self.0,
+            Json(ErrorBody {
+                error: self.1.into(),
+                message: self.2,
+            }),
+        )
+            .into_response()
     }
 }
 
@@ -82,7 +97,11 @@ impl From<VaultError> for ApiError {
             VaultError::MissingUpload(_) => ApiError(StatusCode::CONFLICT, "missing_upload", msg),
             VaultError::Stopped(_) => ApiError(StatusCode::LOCKED, "stopped", msg),
             VaultError::Quarantined { .. } => ApiError(StatusCode::CONFLICT, "quarantined", msg),
-            VaultError::Internal(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("{e:#}")),
+            VaultError::Internal(e) => ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("{e:#}"),
+            ),
         }
     }
 }
@@ -95,7 +114,9 @@ impl From<anyhow::Error> for ApiError {
 
 type ApiResult<T> = Result<T, ApiError>;
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, VaultError> + Send + 'static) -> ApiResult<T> {
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, VaultError> + Send + 'static,
+) -> ApiResult<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
@@ -103,7 +124,11 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, VaultError> +
 }
 
 pub fn router(state: AppState, cfg: &ServerConfig) -> Router {
-    let origins: Vec<HeaderValue> = cfg.cors_origins.iter().filter_map(|o| o.parse().ok()).collect();
+    let origins: Vec<HeaderValue> = cfg
+        .cors_origins
+        .iter()
+        .filter_map(|o| o.parse().ok())
+        .collect();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
@@ -138,7 +163,14 @@ async fn auth(State(st): State<AppState>, mut req: Request, next: Next) -> Respo
         .unwrap_or("");
     let device = match st.device_for(token) {
         Ok(Some(d)) if !token.is_empty() => d,
-        Ok(_) => return ApiError(StatusCode::UNAUTHORIZED, "unauthorized", "unknown device token".into()).into_response(),
+        Ok(_) => {
+            return ApiError(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "unknown device token".into(),
+            )
+            .into_response()
+        }
         Err(e) => return ApiError::from(e).into_response(),
     };
     // A stopped device may only say hello (to learn why it is stopped).
@@ -151,7 +183,10 @@ async fn auth(State(st): State<AppState>, mut req: Request, next: Next) -> Respo
     next.run(req).await
 }
 
-async fn hello(State(st): State<AppState>, Extension(Device(device)): Extension<Device>) -> ApiResult<Json<Hello>> {
+async fn hello(
+    State(st): State<AppState>,
+    Extension(Device(device)): Extension<Device>,
+) -> ApiResult<Json<Hello>> {
     let v = st.vault.clone();
     blocking(move || {
         v.touch_device(&device, false)?;
@@ -194,7 +229,10 @@ async fn changes(
 fn octets(bytes: Body) -> Response {
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .header(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable",
+        )
         .body(bytes)
         .unwrap()
 }
@@ -203,34 +241,63 @@ async fn blob(State(st): State<AppState>, Path(oid): Path<String>) -> ApiResult<
     let v = st.vault.clone();
     match blocking(move || Ok(v.read_blob(&oid)?)).await? {
         Some(bytes) => Ok(octets(Body::from(bytes))),
-        None => Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such blob".into())),
+        None => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such blob".into(),
+        )),
     }
 }
 
 async fn lfs(State(st): State<AppState>, Path(oid): Path<String>) -> ApiResult<Response> {
     let Some(path) = st.vault.lfs_object(&oid) else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such LFS object".into()));
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such LFS object".into(),
+        ));
     };
-    let file = tokio::fs::File::open(path).await.map_err(anyhow::Error::from)?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(anyhow::Error::from)?;
     let len = file.metadata().await.map_err(anyhow::Error::from)?.len();
     let mut resp = octets(Body::from_stream(tokio_util::io::ReaderStream::new(file)));
-    resp.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, len.into());
     Ok(resp)
 }
 
-async fn upload(State(st): State<AppState>, Path(sha): Path<String>, body: Body) -> ApiResult<StatusCode> {
+async fn upload(
+    State(st): State<AppState>,
+    Path(sha): Path<String>,
+    body: Body,
+) -> ApiResult<StatusCode> {
     if !store::is_sha256_hex(&sha) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "upload path must be a lowercase sha256".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "upload path must be a lowercase sha256".into(),
+        ));
     }
     let layout = &st.vault.layout;
     let dest = layout.upload(&sha);
-    let tmp = layout.upload_tmp().join(format!("{sha}.{}", hex::encode(rand::random::<[u8; 6]>())));
-    let mut file = tokio::fs::File::create(&tmp).await.map_err(anyhow::Error::from)?;
+    let tmp = layout
+        .upload_tmp()
+        .join(format!("{sha}.{}", hex::encode(rand::random::<[u8; 6]>())));
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(anyhow::Error::from)?;
     let mut hasher = Sha256::new();
     let mut stream = body.into_data_stream();
     let result: ApiResult<()> = async {
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ApiError(StatusCode::BAD_REQUEST, "bad_request", format!("upload interrupted: {e}")))?;
+            let chunk = chunk.map_err(|e| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("upload interrupted: {e}"),
+                )
+            })?;
             hasher.update(&chunk);
             file.write_all(&chunk).await.map_err(anyhow::Error::from)?;
         }
@@ -245,14 +312,25 @@ async fn upload(State(st): State<AppState>, Path(sha): Path<String>, body: Body)
     let got = hex::encode(hasher.finalize());
     if got != sha {
         let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", format!("content hashes to {got}, not {sha}")));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("content hashes to {got}, not {sha}"),
+        ));
     }
-    tokio::fs::rename(&tmp, &dest).await.map_err(anyhow::Error::from)?;
+    tokio::fs::rename(&tmp, &dest)
+        .await
+        .map_err(anyhow::Error::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn missing(State(st): State<AppState>, Json(req): Json<MissingRequest>) -> Json<MissingResponse> {
-    Json(MissingResponse { missing: st.vault.missing_uploads(&req.sha256) })
+async fn missing(
+    State(st): State<AppState>,
+    Json(req): Json<MissingRequest>,
+) -> Json<MissingResponse> {
+    Json(MissingResponse {
+        missing: st.vault.missing_uploads(&req.sha256),
+    })
 }
 
 async fn push(
