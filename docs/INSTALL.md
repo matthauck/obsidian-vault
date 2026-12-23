@@ -4,7 +4,13 @@ The order follows the plan: server first, then a test vault on the Mac,
 then a test vault on the iPhone, and only then the real vault. Nothing here
 touches the iCloud vault until step 9, and even then its files stay.
 
-## 1. The image
+## 1. The image and the plugin release
+
+Run the "Release plugin" workflow once from the repo's Actions tab (Run
+workflow on `main`). It publishes release `0.1.0` with `main.js` and
+`manifest.json`, which BRAT and the manual install below use.
+
+### The image
 
 Every push to `main` that touches the server builds
 `ghcr.io/matthauck/obsidian-sync:latest` (amd64) with
@@ -200,6 +206,7 @@ remove <name>` revokes one.
 - A device shows "⛔ Sync stopped": run `vaultctl quarantine show <id>`,
   then `accept` or `reject`. `vaultctl resume <device>` only unlocks it.
 - Updating the server: pull the new image and restart. Updating the
-  plugin: bump the version in `manifest.json` and `versions.json`, push a
-  tag with that version (e.g. `0.1.1`) and BRAT picks it up.
+  plugin: bump the version in `manifest.json` and `versions.json`, then run
+  the "Release plugin" workflow in the repo's Actions tab (or push a tag
+  with that version, e.g. `0.1.1`). BRAT picks it up.
 - Restores: see [RESTORE.md](RESTORE.md).
