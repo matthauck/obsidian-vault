@@ -1,0 +1,482 @@
+//! End-to-end tests of the HTTP API against a real git repo in a temp dir.
+//! One test per row of the conflict table in docs/PROTOCOL.md, plus guards,
+//! LFS, auth and the mirror.
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+use vaultd::server::{router, AppState, ServerConfig};
+use vaultd::store::Registry;
+use vaultd::Vault;
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    vault: Vault,
+    app: Router,
+    phone: String,
+    mac: String,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::init(tmp.path().join("data")).unwrap();
+    let mut reg = Registry::default();
+    let phone = reg.add("iPhone").unwrap();
+    let mac = reg.add("laptop").unwrap();
+    reg.save(&vault.layout).unwrap();
+    let app = router(AppState::new(vault.clone()), &ServerConfig::default());
+    Fixture { _tmp: tmp, vault, app, phone, mac }
+}
+
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+impl Fixture {
+    async fn call(&self, token: &str, method: &str, uri: &str, body: Body) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+
+    async fn json(&self, token: &str, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+        let (s, b) = self.call(token, method, uri, Body::from(body.to_string())).await;
+        (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+
+    async fn upload(&self, token: &str, bytes: &[u8]) -> String {
+        let h = sha(bytes);
+        let (s, b) = self.call(token, "PUT", &format!("/api/v1/upload/{h}"), Body::from(bytes.to_vec())).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+        h
+    }
+
+    async fn changes(&self, token: &str, since: Option<&str>) -> Value {
+        let uri = match since {
+            Some(s) => format!("/api/v1/changes?since={s}"),
+            None => "/api/v1/changes".into(),
+        };
+        let (s, v) = self.json(token, "GET", &uri, Value::Null).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    }
+
+    async fn push(&self, token: &str, changes: Value) -> (StatusCode, Value) {
+        self.json(token, "POST", "/api/v1/push", json!({"protocol": 1, "changes": changes})).await
+    }
+
+    /// Uploads and pushes one file; returns the response.
+    async fn put(&self, token: &str, path: &str, base: Option<&str>, bytes: &[u8]) -> Value {
+        let h = self.upload(token, bytes).await;
+        let (s, v) = self.push(token, json!([{"op":"upsert","path":path,"base":base,"sha256":h,"size":bytes.len()}])).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    }
+
+    async fn content(&self, path: &str) -> Option<Vec<u8>> {
+        let tree = self.vault.tree().unwrap();
+        let e = tree.get(path)?;
+        match self.vault.lfs_ref(path, &e.oid).unwrap() {
+            Some(r) => Some(std::fs::read(self.vault.lfs_object(&r.oid).unwrap()).unwrap()),
+            None => Some(self.vault.git.cat_blob(&e.oid).unwrap()),
+        }
+    }
+
+    fn blob(&self, path: &str) -> String {
+        self.vault.tree().unwrap()[path].oid.clone()
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.vault.tree().unwrap().keys().cloned().collect()
+    }
+}
+
+fn result<'a>(resp: &'a Value, path: &str) -> &'a Value {
+    resp["results"].as_array().unwrap().iter().find(|r| r["path"] == path).unwrap_or_else(|| panic!("no result for {path} in {resp}"))
+}
+
+#[tokio::test]
+async fn hello_and_auth() {
+    let f = fixture();
+    let (s, v) = f.json(&f.phone, "GET", "/api/v1/hello", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["device"], "iPhone");
+    assert_eq!(v["protocol"], 1);
+    assert_eq!(v["reset"], false);
+    let (s, v) = f.json("nope", "GET", "/api/v1/hello", Value::Null).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(v["error"], "unauthorized");
+    let (s, _) = f.json("", "GET", "/api/v1/changes", Value::Null).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn new_file_reaches_other_device() {
+    let f = fixture();
+    let start = f.changes(&f.mac, None).await;
+    assert_eq!(start["changes"].as_array().unwrap().len(), 0, ".gitattributes stays server-side");
+    let head0 = start["head"].as_str().unwrap().to_string();
+
+    let r = f.put(&f.phone, "Inbox/Idea.md", None, b"# Idea\n").await;
+    assert_eq!(result(&r, "Inbox/Idea.md")["status"], "applied");
+    assert_eq!(result(&r, "Inbox/Idea.md")["accepted"], true);
+
+    let c = f.changes(&f.mac, Some(&head0)).await;
+    assert_eq!(c["full"], false);
+    let ch = &c["changes"][0];
+    assert_eq!(ch["op"], "upsert");
+    assert_eq!(ch["path"], "Inbox/Idea.md");
+    assert_eq!(ch["size"], 7);
+    let (s, body) = f.call(&f.mac, "GET", &format!("/api/v1/blob/{}", ch["blob"].as_str().unwrap()), Body::empty()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body, b"# Idea\n");
+
+    // The commit is authored by the device.
+    let log = f.vault.git.log_line("main").unwrap();
+    assert!(log.contains("iPhone: 1 added"), "{log}");
+}
+
+#[tokio::test]
+async fn same_note_different_parts_merges() {
+    let f = fixture();
+    f.put(&f.phone, "n.md", None, b"one\ntwo\nthree\nfour\nfive\n").await;
+    let base = f.blob("n.md");
+    f.put(&f.phone, "n.md", Some(&base), b"ONE\ntwo\nthree\nfour\nfive\n").await;
+    let r = f.put(&f.mac, "n.md", Some(&base), b"one\ntwo\nthree\nfour\nFIVE\n").await;
+    let res = result(&r, "n.md");
+    assert_eq!(res["status"], "merged");
+    assert_eq!(res["accepted"], false);
+    assert_eq!(f.content("n.md").await.unwrap(), b"ONE\ntwo\nthree\nfour\nFIVE\n");
+    assert_eq!(f.paths(), vec!["n.md"]);
+}
+
+#[tokio::test]
+async fn same_lines_make_a_conflict_copy() {
+    let f = fixture();
+    f.put(&f.phone, "Daily/today.md", None, b"plan\n").await;
+    let base = f.blob("Daily/today.md");
+    f.put(&f.phone, "Daily/today.md", Some(&base), b"plan from phone\n").await;
+    let r = f.put(&f.mac, "Daily/today.md", Some(&base), b"plan from mac\n").await;
+    assert_eq!(result(&r, "Daily/today.md")["status"], "conflict");
+    // First to the server keeps the path.
+    assert_eq!(f.content("Daily/today.md").await.unwrap(), b"plan from phone\n");
+    let copy = r["results"].as_array().unwrap().iter().find(|x| x["status"] == "conflict_copy").unwrap();
+    let cp = copy["path"].as_str().unwrap();
+    assert!(cp.starts_with("Daily/today (conflict laptop ") && cp.ends_with(").md"), "{cp}");
+    assert_eq!(f.content(cp).await.unwrap(), b"plan from mac\n");
+    // Never conflict markers in a note.
+    for p in f.paths() {
+        assert!(!String::from_utf8_lossy(&f.content(&p).await.unwrap()).contains("<<<<<<<"));
+    }
+}
+
+#[tokio::test]
+async fn both_create_same_path() {
+    let f = fixture();
+    f.put(&f.phone, "x.md", None, b"phone\n").await;
+    let r = f.put(&f.mac, "x.md", None, b"mac\n").await;
+    assert_eq!(result(&r, "x.md")["status"], "conflict");
+    assert_eq!(f.paths().len(), 2);
+    // Same content from both: nothing to do.
+    let r = f.put(&f.mac, "x.md", None, b"phone\n").await;
+    assert_eq!(result(&r, "x.md")["status"], "unchanged");
+    assert_eq!(result(&r, "x.md")["accepted"], true);
+}
+
+#[tokio::test]
+async fn edit_beats_delete_both_ways() {
+    let f = fixture();
+    f.put(&f.phone, "a.md", None, b"v1\n").await;
+    let base = f.blob("a.md");
+
+    // Phone edits first, then the Mac deletes from the old base: edit stays.
+    f.put(&f.phone, "a.md", Some(&base), b"v2\n").await;
+    let (_, r) = f.push(&f.mac, json!([{"op":"delete","path":"a.md","base":base}])).await;
+    let res = result(&r, "a.md");
+    assert_eq!(res["status"], "kept");
+    assert_eq!(res["accepted"], false);
+    assert_eq!(f.content("a.md").await.unwrap(), b"v2\n");
+
+    // Mac deletes first, then the phone edits from the old base: edit comes back.
+    let base2 = f.blob("a.md");
+    let (_, r) = f.push(&f.mac, json!([{"op":"delete","path":"a.md","base":base2}])).await;
+    assert_eq!(result(&r, "a.md")["status"], "applied");
+    assert!(f.content("a.md").await.is_none());
+    let r = f.put(&f.phone, "a.md", Some(&base2), b"v3\n").await;
+    assert_eq!(result(&r, "a.md")["status"], "applied");
+    assert_eq!(f.content("a.md").await.unwrap(), b"v3\n");
+}
+
+#[tokio::test]
+async fn edit_follows_a_rename() {
+    let f = fixture();
+    f.put(&f.phone, "old.md", None, b"title\n\nbody\n\nend\n").await;
+    let base = f.blob("old.md");
+    // Phone edits the old name.
+    f.put(&f.phone, "old.md", Some(&base), b"title\n\nbody edited on phone\n\nend\n").await;
+    // Mac renames it (and adds a line) without having seen that edit.
+    let new = b"title\n\nbody\n\nend\nadded on mac\n";
+    let h = f.upload(&f.mac, new).await;
+    let (s, r) = f
+        .push(&f.mac, json!([{"op":"rename","from":"old.md","path":"Archive/new.md","base":base,"sha256":h,"size":new.len()}]))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(result(&r, "old.md")["blob"], Value::Null);
+    assert_eq!(result(&r, "Archive/new.md")["status"], "merged");
+    assert_eq!(f.paths(), vec!["Archive/new.md"]);
+    assert_eq!(f.content("Archive/new.md").await.unwrap(), b"title\n\nbody edited on phone\n\nend\nadded on mac\n");
+}
+
+#[tokio::test]
+async fn plain_rename_is_a_move() {
+    let f = fixture();
+    f.put(&f.phone, "a.md", None, b"x\n").await;
+    let base = f.blob("a.md");
+    let h = f.upload(&f.phone, b"x\n").await;
+    let (_, r) = f.push(&f.phone, json!([{"op":"rename","from":"a.md","path":"b.md","base":base,"sha256":h,"size":2}])).await;
+    assert_eq!(result(&r, "b.md")["status"], "applied");
+    assert_eq!(result(&r, "b.md")["accepted"], true);
+    assert_eq!(f.paths(), vec!["b.md"]);
+    assert!(f.vault.git.log_line("main").unwrap().contains("1 renamed"));
+}
+
+#[tokio::test]
+async fn attachments_go_to_lfs_and_conflict_as_copies() {
+    let f = fixture();
+    let img1: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let r = f.put(&f.phone, "Attachments/IMG_1.HEIC", None, &img1).await;
+    let res = result(&r, "Attachments/IMG_1.HEIC");
+    assert_eq!(res["lfs"]["oid"], sha(&img1));
+    assert_eq!(res["lfs"]["size"], img1.len());
+    // Stored as a pointer in git.
+    let pointer = f.vault.git.cat_blob(&f.blob("Attachments/IMG_1.HEIC")).unwrap();
+    assert!(String::from_utf8_lossy(&pointer).starts_with("version https://git-lfs.github.com/spec/v1"));
+    // Listed with its LFS ref and real size, downloadable through /lfs.
+    let c = f.changes(&f.mac, None).await;
+    let ch = &c["changes"][0];
+    assert_eq!(ch["size"], img1.len());
+    let (s, body) = f.call(&f.mac, "GET", &format!("/api/v1/lfs/{}", sha(&img1)), Body::empty()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body, img1);
+
+    // Both change it: the first stays, the second is a copy. No merge.
+    let base = f.blob("Attachments/IMG_1.HEIC");
+    let mut img2 = img1.clone();
+    img2[0] = 7;
+    let mut img3 = img1.clone();
+    img3[1] = 9;
+    f.put(&f.phone, "Attachments/IMG_1.HEIC", Some(&base), &img2).await;
+    let r = f.put(&f.mac, "Attachments/IMG_1.HEIC", Some(&base), &img3).await;
+    assert_eq!(result(&r, "Attachments/IMG_1.HEIC")["status"], "conflict");
+    assert_eq!(f.content("Attachments/IMG_1.HEIC").await.unwrap(), img2);
+    let copy = r["results"].as_array().unwrap().iter().find(|x| x["status"] == "conflict_copy").unwrap();
+    assert!(copy["path"].as_str().unwrap().ends_with(").HEIC"));
+    assert_eq!(f.content(copy["path"].as_str().unwrap()).await.unwrap(), img3);
+    assert!(f.vault.check().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn binary_without_lfs_extension_is_not_merged() {
+    let f = fixture();
+    f.put(&f.phone, "data.bin", None, b"\0\x01\x02").await;
+    let base = f.blob("data.bin");
+    f.put(&f.phone, "data.bin", Some(&base), b"\0\x01\x03").await;
+    let r = f.put(&f.mac, "data.bin", Some(&base), b"\0\x01\x04").await;
+    assert_eq!(result(&r, "data.bin")["status"], "conflict");
+}
+
+#[tokio::test]
+async fn mass_delete_is_quarantined_then_rejected() {
+    let f = fixture();
+    let mut changes = vec![];
+    for i in 0..30 {
+        let body = format!("note {i}\n");
+        let h = f.upload(&f.phone, body.as_bytes()).await;
+        changes.push(json!({"op":"upsert","path":format!("n{i:02}.md"),"base":null,"sha256":h,"size":body.len()}));
+    }
+    let (s, _) = f.push(&f.phone, json!(changes)).await;
+    assert_eq!(s, StatusCode::OK);
+    let head = f.vault.head().unwrap();
+
+    let deletes: Vec<Value> = f
+        .vault
+        .tree()
+        .unwrap()
+        .iter()
+        .take(25)
+        .map(|(p, e)| json!({"op":"delete","path":p,"base":e.oid}))
+        .collect();
+    let (s, v) = f.push(&f.mac, json!(deletes)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "quarantined");
+    assert_eq!(f.vault.head().unwrap(), head, "main did not move");
+    assert_eq!(f.paths().len(), 30);
+
+    // The Mac is stopped: hello explains, everything else is refused.
+    let (s, h) = f.json(&f.mac, "GET", "/api/v1/hello", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h["stopped"].as_str().unwrap().contains("delete 25 of 30"));
+    let (s, v) = f.json(&f.mac, "GET", "/api/v1/changes", Value::Null).await;
+    assert_eq!(s, StatusCode::LOCKED);
+    assert_eq!(v["error"], "stopped");
+    // Other devices carry on.
+    assert_eq!(f.json(&f.phone, "GET", "/api/v1/changes", Value::Null).await.0, StatusCode::OK);
+
+    let q = f.vault.quarantined().unwrap();
+    assert_eq!(q.len(), 1);
+    assert!(f.vault.git.resolve(&q[0].refname()).unwrap().is_some());
+    f.vault.reject_quarantine(&q[0].id).unwrap();
+    assert!(f.vault.quarantined().unwrap().is_empty());
+    let (_, h) = f.json(&f.mac, "GET", "/api/v1/hello", Value::Null).await;
+    assert_eq!(h["stopped"], Value::Null);
+    assert_eq!(h["reset"], true);
+    // A full listing ends the reset.
+    let c = f.changes(&f.mac, None).await;
+    assert_eq!(c["changes"].as_array().unwrap().len(), 30);
+    let (_, h) = f.json(&f.mac, "GET", "/api/v1/hello", Value::Null).await;
+    assert_eq!(h["reset"], false);
+    assert!(f.vault.git.resolve(&format!("refs/rejected/{}", q[0].id)).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn quarantine_accept_applies_it() {
+    let f = fixture();
+    for i in 0..22 {
+        f.put(&f.phone, &format!("n{i}.md"), None, format!("{i}\n").as_bytes()).await;
+    }
+    let deletes: Vec<Value> =
+        f.vault.tree().unwrap().iter().map(|(p, e)| json!({"op":"delete","path":p,"base":e.oid})).collect();
+    let (s, _) = f.push(&f.phone, json!(deletes)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let id = f.vault.quarantined().unwrap()[0].id.clone();
+    f.vault.accept_quarantine(&id).unwrap();
+    assert!(f.paths().is_empty());
+    assert!(f.vault.stopped_reason("iPhone").is_none());
+}
+
+#[tokio::test]
+async fn emptying_a_note_is_quarantined() {
+    let f = fixture();
+    f.put(&f.phone, "big.md", None, b"lots of words\n").await;
+    let base = f.blob("big.md");
+    let h = f.upload(&f.phone, b"").await;
+    let (s, v) = f.push(&f.phone, json!([{"op":"upsert","path":"big.md","base":base,"sha256":h,"size":0}])).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("empty notes"));
+    // An empty new note is fine.
+    let r = f.put(&f.mac, "blank.md", None, b"").await;
+    assert_eq!(result(&r, "blank.md")["status"], "applied");
+}
+
+#[tokio::test]
+async fn upload_rules() {
+    let f = fixture();
+    let (s, _) = f.call(&f.phone, "PUT", &format!("/api/v1/upload/{}", sha(b"x")), Body::from("y")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = f.call(&f.phone, "PUT", "/api/v1/upload/..%2Fetc", Body::from("y")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, v) = f.json(&f.phone, "POST", "/api/v1/missing", json!({"sha256": [sha(b"abc")]})).await;
+    assert_eq!(v["missing"][0], sha(b"abc"));
+    f.upload(&f.phone, b"abc").await;
+    let (_, v) = f.json(&f.phone, "POST", "/api/v1/missing", json!({"sha256": [sha(b"abc")]})).await;
+    assert_eq!(v["missing"].as_array().unwrap().len(), 0);
+    // Push without upload.
+    let (s, v) = f.push(&f.phone, json!([{"op":"upsert","path":"a.md","base":null,"sha256":sha(b"zzz"),"size":3}])).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(v["error"], "missing_upload");
+    // Bad paths.
+    for p in ["../x.md", ".git/config", ".gitattributes", "/abs.md"] {
+        let (s, _) = f.push(&f.phone, json!([{"op":"upsert","path":p,"base":null,"sha256":sha(b"abc"),"size":3}])).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{p}");
+    }
+    // Wrong protocol.
+    let (s, _) = f.json(&f.phone, "POST", "/api/v1/push", json!({"protocol": 99, "changes": []})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn unknown_since_gives_a_full_listing() {
+    let f = fixture();
+    f.put(&f.phone, "a.md", None, b"a\n").await;
+    let c = f.changes(&f.mac, Some(&"0".repeat(40))).await;
+    assert_eq!(c["full"], true);
+    assert_eq!(c["changes"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cors_allows_obsidian_origins() {
+    let f = fixture();
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri("/api/v1/blob/abc")
+        .header("origin", "capacitor://localhost")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "authorization")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.headers()["access-control-allow-origin"], "capacitor://localhost");
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri("/api/v1/blob/abc")
+        .header("origin", "https://evil.example")
+        .header("access-control-request-method", "GET")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert!(resp.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn mirror_pushes_commits_and_lfs_objects() {
+    let f = fixture();
+    let img: Vec<u8> = (0..50_000u32).map(|i| (i * 7 % 256) as u8).collect();
+    f.put(&f.phone, "note.md", None, b"hi\n").await;
+    f.put(&f.phone, "pic.png", None, &img).await;
+
+    let remote = f._tmp.path().join("mirror.git");
+    vaultd::git::Git::new(&remote).init_bare().unwrap();
+    let cfg = vaultd::mirror::MirrorConfig { remote: format!("file://{}", remote.display()), ssh_key: None };
+    vaultd::mirror::push(&f.vault, &cfg).unwrap();
+
+    // A normal clone of the mirror (as Claude would make one) has the note
+    // and the real image, fetched from LFS.
+    let work = f._tmp.path().join("clone");
+    let st = std::process::Command::new("git")
+        // Same as having run `git lfs install`, without touching global config.
+        .args(["-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true"])
+        .args(["-c", "filter.lfs.smudge=git-lfs smudge -- %f", "-c", "filter.lfs.clean=git-lfs clean -- %f"])
+        .args(["clone", "--quiet"])
+        .arg(format!("file://{}", remote.display()))
+        .arg(&work)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(std::fs::read(work.join("note.md")).unwrap(), b"hi\n");
+    assert!(std::fs::read(work.join("pic.png")).unwrap() == img, "image came back as an LFS pointer, not the file");
+    let st: vaultd::store::MirrorState = vaultd::store::read_json(&f.vault.layout.mirror_state()).unwrap().unwrap();
+    assert!(st.last_error.is_none());
+    assert_eq!(st.last_ok_head, f.vault.head().unwrap());
+}
+
+#[tokio::test]
+async fn export_restores_files() {
+    let f = fixture();
+    f.put(&f.phone, "a/b.md", None, b"b\n").await;
+    f.put(&f.phone, "c.pdf", None, b"%PDF-1.4 fake").await;
+    let out = f._tmp.path().join("restore");
+    assert_eq!(f.vault.export("main", &out).unwrap(), 2);
+    assert_eq!(std::fs::read(out.join("a/b.md")).unwrap(), b"b\n");
+    assert_eq!(std::fs::read(out.join("c.pdf")).unwrap(), b"%PDF-1.4 fake");
+    assert!(!out.join(".gitattributes").exists());
+}

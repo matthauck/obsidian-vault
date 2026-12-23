@@ -1,0 +1,162 @@
+//! JSON types exchanged between the plugin and vaultd. See docs/PROTOCOL.md.
+//!
+//! The TypeScript mirror of these types lives in plugin/src/core/protocol.ts.
+//! The JSON fixtures in tests/fixtures are checked by both sides.
+
+use serde::{Deserialize, Serialize};
+
+/// Bumped on any incompatible change. Client and server refuse to sync
+/// with a different version instead of guessing.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// `GET /api/v1/hello`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u32,
+    pub server_version: String,
+    /// Random id created when the repo was initialised. A client that sees a
+    /// different id than the one it last synced with starts over safely.
+    pub server_id: String,
+    pub device: String,
+    pub head: Option<String>,
+    /// Set when this device has been stopped by a safety guard.
+    pub stopped: Option<String>,
+    /// The device must forget what it knows and start over with a full
+    /// listing (set after a quarantined push is rejected, so the device gets
+    /// back what it deleted).
+    #[serde(default)]
+    pub reset: bool,
+}
+
+/// A git-lfs object: sha256 of the content and its size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LfsRef {
+    pub oid: String,
+    pub size: u64,
+}
+
+/// One entry of `GET /api/v1/changes`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum RemoteChange {
+    Upsert {
+        path: String,
+        /// git blob id at this path (for LFS files, the pointer's blob id).
+        blob: String,
+        /// Size of the file content (for LFS files, the real file size).
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lfs: Option<LfsRef>,
+    },
+    Delete {
+        path: String,
+    },
+}
+
+impl RemoteChange {
+    pub fn path(&self) -> &str {
+        match self {
+            RemoteChange::Upsert { path, .. } | RemoteChange::Delete { path } => path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangesResponse {
+    pub head: Option<String>,
+    /// True when this is a full listing (no `since`, or `since` unknown):
+    /// any file the client tracks that is not listed is gone on the server.
+    pub full: bool,
+    pub changes: Vec<RemoteChange>,
+}
+
+/// One change in a push. File bodies are uploaded first with
+/// `PUT /api/v1/upload/{sha256}`, then referenced here by sha256.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum PushChange {
+    Upsert {
+        path: String,
+        /// Server blob the device last saw at this path; None for a new file.
+        base: Option<String>,
+        sha256: String,
+        size: u64,
+    },
+    Delete {
+        path: String,
+        base: String,
+    },
+    Rename {
+        from: String,
+        path: String,
+        /// Server blob the device last saw at `from`.
+        base: String,
+        sha256: String,
+        size: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushRequest {
+    pub protocol: u32,
+    pub changes: Vec<PushChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// The device's change is now on the server as sent.
+    Applied,
+    /// The server already had exactly this.
+    Unchanged,
+    /// Merged with changes from another device; the device must download.
+    Merged,
+    /// The device deleted the file but another device edited it, so the edit
+    /// was kept. The device must download it again.
+    Kept,
+    /// Real conflict: the server's version stays at this path.
+    Conflict,
+    /// The device's version, saved beside the conflicting file.
+    ConflictCopy,
+}
+
+/// What is at a path on the server after the push.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushResult {
+    pub path: String,
+    pub status: Status,
+    /// Blob now at the path; None if the path is absent.
+    pub blob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs: Option<LfsRef>,
+    /// True when the server's content at this path is exactly what the
+    /// device sent (or, for a delete, the path is gone as asked).
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushResponse {
+    pub head: Option<String>,
+    pub results: Vec<PushResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissingRequest {
+    pub sha256: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissingResponse {
+    pub missing: Vec<String>,
+}
+
+/// Body of every non-2xx response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    /// Machine-readable: bad_request, unauthorized, stopped, quarantined,
+    /// missing_upload, protocol_mismatch, internal.
+    pub error: String,
+    pub message: String,
+}

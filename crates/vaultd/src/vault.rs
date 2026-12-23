@@ -1,0 +1,702 @@
+//! The vault: everything vaultd does to the repo, independent of HTTP.
+
+use crate::git::{Author, DiffEntry, Entry, Git, MergeOutcome, Tree, MAIN_REF};
+use crate::store::{self, Layout, QuarantineRecord};
+use anyhow::{anyhow, Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::path::PathBuf;
+use vaultd_core::conflict::conflict_path;
+use vaultd_core::guard::{self, GuardConfig};
+use vaultd_core::paths::{self, LfsRules};
+use vaultd_core::protocol::*;
+use vaultd_core::rules::{plan_delete, plan_rename, plan_upsert, DeletePlan, RenamePlan, UpsertPlan};
+
+#[derive(Debug, thiserror::Error)]
+pub enum VaultError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("upload {0} is missing; upload it before pushing")]
+    MissingUpload(String),
+    #[error("device stopped: {0}")]
+    Stopped(String),
+    #[error("push quarantined ({id}): {reason}")]
+    Quarantined { id: String, reason: String },
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+pub type VResult<T> = std::result::Result<T, VaultError>;
+
+#[derive(Debug, Clone)]
+pub struct Vault {
+    pub layout: Layout,
+    pub git: Git,
+    pub lfs: LfsRules,
+    pub guard: GuardConfig,
+}
+
+/// Holds the repo write lock (a file lock, shared with vaultctl).
+pub struct WriteLock(#[allow(dead_code)] File);
+
+const NEW_FILE_MODE: &str = "100644";
+
+/// A device's content after it has been stored in git or LFS.
+struct Ingested {
+    oid: String,
+    lfs: Option<LfsRef>,
+    /// Content, when it is text that can be merged (never for LFS files).
+    text: Option<Vec<u8>>,
+}
+
+impl Vault {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let layout = Layout::new(root);
+        if !layout.repo().join("HEAD").exists() {
+            anyhow::bail!("no vault repo at {} (run `vaultctl init`)", layout.repo().display());
+        }
+        layout.create_dirs()?;
+        Ok(Self::with_layout(layout))
+    }
+
+    fn with_layout(layout: Layout) -> Self {
+        let git = Git::new(layout.repo());
+        Self { layout, git, lfs: LfsRules::default(), guard: GuardConfig::default() }
+    }
+
+    pub fn is_initialized(root: impl Into<PathBuf>) -> bool {
+        Layout::new(root).repo().join("HEAD").exists()
+    }
+
+    /// Creates the data directory, the bare repo and a first commit holding
+    /// `.gitattributes` (so GitHub clones fetch attachments from LFS).
+    pub fn init(root: impl Into<PathBuf>) -> Result<Self> {
+        let layout = Layout::new(root);
+        if layout.repo().join("HEAD").exists() {
+            anyhow::bail!("{} already holds a vault", layout.root.display());
+        }
+        std::fs::create_dir_all(&layout.root)?;
+        layout.create_dirs()?;
+        let v = Self::with_layout(layout);
+        v.git.init_bare()?;
+        std::fs::create_dir_all(v.layout.lfs_objects())?;
+        store::atomic_write(&v.layout.server_id(), store::new_token()[3..19].as_bytes())?;
+        let attrs = v.git.hash_bytes(v.lfs.gitattributes().as_bytes())?;
+        let commit = v
+            .git
+            .commit_changes(
+                None,
+                &[(".gitattributes".into(), Entry { mode: NEW_FILE_MODE.into(), oid: attrs })],
+                &[],
+                "Initialize vault",
+                &Author { name: "vaultd", email: "vaultd@localhost" },
+            )?
+            .ok_or_else(|| anyhow!("empty first commit"))?;
+        v.git.update_ref(MAIN_REF, &commit, None)?;
+        Ok(v)
+    }
+
+    pub fn lock(&self) -> Result<WriteLock> {
+        let f = File::options().create(true).truncate(false).write(true).open(self.layout.lock())?;
+        f.lock().context("locking the vault")?;
+        Ok(WriteLock(f))
+    }
+
+    pub fn server_id(&self) -> Result<String> {
+        Ok(std::fs::read_to_string(self.layout.server_id())?.trim().to_string())
+    }
+
+    pub fn head(&self) -> Result<Option<String>> {
+        self.git.head()
+    }
+
+    /// Files on the server at HEAD, without server-managed ones.
+    pub fn tree(&self) -> Result<Tree> {
+        let mut t = self.git.ls_tree(self.head()?.as_deref())?;
+        t.retain(|p, _| !paths::is_server_managed(p));
+        Ok(t)
+    }
+
+    // ---- reading ------------------------------------------------------------
+
+    pub fn changes(&self, since: Option<&str>) -> Result<ChangesResponse> {
+        let head = self.head()?;
+        let Some(head_oid) = head.clone() else {
+            return Ok(ChangesResponse { head: None, full: true, changes: vec![] });
+        };
+        let known_since = match since {
+            Some(s) if store::is_git_oid(s) && self.git.is_ancestor(s, &head_oid).unwrap_or(false) => Some(s),
+            _ => None,
+        };
+        let entries: Vec<(String, Option<String>)> = match known_since {
+            Some(s) => self
+                .git
+                .diff(s, &head_oid)?
+                .into_iter()
+                .map(|d| match d {
+                    DiffEntry::Upsert { path, oid } => (path, Some(oid)),
+                    DiffEntry::Delete { path } => (path, None),
+                })
+                .collect(),
+            None => self.tree()?.into_iter().map(|(p, e)| (p, Some(e.oid))).collect(),
+        };
+        let entries: Vec<_> = entries.into_iter().filter(|(p, _)| !paths::is_server_managed(p)).collect();
+        let oids: Vec<&str> = entries.iter().filter_map(|(_, o)| o.as_deref()).collect();
+        let mut sizes = self.git.blob_sizes(&oids)?.into_iter();
+        let mut changes = Vec::with_capacity(entries.len());
+        for (path, oid) in entries {
+            match oid {
+                None => changes.push(RemoteChange::Delete { path }),
+                Some(blob) => {
+                    let size = sizes.next().unwrap_or(0);
+                    let lfs = self.lfs_ref(&path, &blob)?;
+                    let size = lfs.as_ref().map(|l| l.size).unwrap_or(size);
+                    changes.push(RemoteChange::Upsert { path, blob, size, lfs });
+                }
+            }
+        }
+        Ok(ChangesResponse { head, full: known_since.is_none(), changes })
+    }
+
+    /// The LFS object behind a blob, if the path is LFS-tracked.
+    pub fn lfs_ref(&self, path: &str, oid: &str) -> Result<Option<LfsRef>> {
+        if !self.lfs.is_lfs(path) {
+            return Ok(None);
+        }
+        Ok(store::parse_lfs_pointer(&self.git.cat_blob(oid)?))
+    }
+
+    pub fn read_blob(&self, oid: &str) -> Result<Option<Vec<u8>>> {
+        if !store::is_git_oid(oid) || !self.git.blob_exists(oid)? {
+            return Ok(None);
+        }
+        Ok(Some(self.git.cat_blob(oid)?))
+    }
+
+    pub fn lfs_object(&self, oid: &str) -> Option<PathBuf> {
+        if !store::is_sha256_hex(oid) {
+            return None;
+        }
+        let p = self.layout.lfs_object(oid);
+        p.exists().then_some(p)
+    }
+
+    pub fn missing_uploads(&self, shas: &[String]) -> Vec<String> {
+        shas.iter()
+            .filter(|s| !store::is_sha256_hex(s) || !self.layout.upload(s).exists())
+            .cloned()
+            .collect()
+    }
+
+    // ---- devices ------------------------------------------------------------
+
+    pub fn stopped_reason(&self, device: &str) -> Option<String> {
+        std::fs::read_to_string(self.layout.stopped(device)).ok()
+    }
+
+    pub fn stop_device(&self, device: &str, reason: &str) -> Result<()> {
+        store::atomic_write(&self.layout.stopped(device), reason.as_bytes())
+    }
+
+    pub fn resume_device(&self, device: &str) -> Result<bool> {
+        match std::fs::remove_file(self.layout.stopped(device)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn needs_reset(&self, device: &str) -> bool {
+        self.layout.reset(device).exists()
+    }
+
+    pub fn clear_reset(&self, device: &str) -> Result<()> {
+        match std::fs::remove_file(self.layout.reset(device)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn touch_device(&self, device: &str, pushed: bool) -> Result<()> {
+        let p = self.layout.device_state(device);
+        let mut st: store::DeviceState = store::read_json(&p)?.unwrap_or_default();
+        let now = store::now_rfc3339();
+        st.last_seen = Some(now.clone());
+        if pushed {
+            st.last_push = Some(now);
+            st.last_head = self.head()?;
+        }
+        store::write_json(&p, &st)
+    }
+
+    // ---- pushing ------------------------------------------------------------
+
+    /// Applies a device's push. Takes the write lock itself.
+    pub fn push(&self, device: &str, req: &PushRequest) -> VResult<PushResponse> {
+        if req.protocol != PROTOCOL_VERSION {
+            return Err(VaultError::BadRequest(format!(
+                "protocol {} not supported (server speaks {PROTOCOL_VERSION})",
+                req.protocol
+            )));
+        }
+        if let Some(reason) = self.stopped_reason(device) {
+            return Err(VaultError::Stopped(reason));
+        }
+        let _lock = self.lock()?;
+        let resp = self.apply(device, req, false)?;
+        self.touch_device(device, true)?;
+        Ok(resp)
+    }
+
+    fn validate(&self, req: &PushRequest) -> VResult<()> {
+        let check = |p: &str| paths::validate(p).map_err(|e| VaultError::BadRequest(e.0));
+        let mut seen = BTreeSet::new();
+        for c in &req.changes {
+            let ps: Vec<&str> = match c {
+                PushChange::Upsert { path, .. } | PushChange::Delete { path, .. } => vec![path],
+                PushChange::Rename { from, path, .. } => vec![from, path],
+            };
+            for p in ps {
+                check(p)?;
+                if !seen.insert(p.to_string()) {
+                    return Err(VaultError::BadRequest(format!("path {p:?} appears twice in one push")));
+                }
+            }
+            if let PushChange::Upsert { sha256, .. } | PushChange::Rename { sha256, .. } = c {
+                if !store::is_sha256_hex(sha256) {
+                    return Err(VaultError::BadRequest(format!("bad sha256 {sha256:?}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores uploaded content in git (or LFS) and returns its blob id.
+    fn ingest(&self, path: &str, sha: &str) -> VResult<Ingested> {
+        let upload = self.layout.upload(sha);
+        if !upload.exists() {
+            return Err(VaultError::MissingUpload(sha.to_string()));
+        }
+        if self.lfs.is_lfs(path) {
+            let size = std::fs::metadata(&upload).context("upload")?.len();
+            let r = LfsRef { oid: sha.to_string(), size };
+            let dest = self.layout.lfs_object(sha);
+            if !dest.exists() {
+                std::fs::create_dir_all(dest.parent().unwrap()).context("lfs dir")?;
+                let tmp = dest.with_extension("tmp");
+                std::fs::copy(&upload, &tmp).context("copy to lfs")?;
+                std::fs::rename(&tmp, &dest).context("rename into lfs")?;
+            }
+            let oid = self.git.hash_bytes(store::lfs_pointer(&r).as_bytes())?;
+            return Ok(Ingested { oid, lfs: Some(r), text: None });
+        }
+        let bytes = std::fs::read(&upload).context("reading upload")?;
+        let oid = self.git.hash_bytes(&bytes)?;
+        let text = paths::looks_like_text(&bytes).then_some(bytes);
+        Ok(Ingested { oid, lfs: None, text })
+    }
+
+    fn content_of(&self, oid: &str) -> Result<Vec<u8>> {
+        self.git.cat_blob(oid)
+    }
+
+    /// The core of a push. Caller holds the write lock.
+    pub fn apply(&self, device: &str, req: &PushRequest, bypass_guard: bool) -> VResult<PushResponse> {
+        self.validate(req)?;
+        let head = self.head()?;
+        let before = self.tree()?;
+        let mut work = Work { tree: before.clone(), results: vec![], log: vec![] };
+        let mut deletes = 0usize;
+        let mut truncated = Vec::new();
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H%M").to_string();
+
+        for change in &req.changes {
+            match change {
+                PushChange::Upsert { path, base, sha256, .. } => {
+                    let ing = self.ingest(path, sha256)?;
+                    self.check_truncation(path, &work, &ing, &mut truncated)?;
+                    self.resolve_upsert(&mut work, device, &stamp, path, base.as_deref(), ing)?;
+                }
+                PushChange::Delete { path, base } => {
+                    let cur = work.oid(path);
+                    match plan_delete(cur.as_deref(), base) {
+                        DeletePlan::Unchanged => work.result(path, Status::Applied, None, None, true),
+                        DeletePlan::Remove => {
+                            deletes += 1;
+                            work.tree.remove(path);
+                            work.log.push(format!("D {path}"));
+                            work.result(path, Status::Applied, None, None, true);
+                        }
+                        DeletePlan::Keep => {
+                            let lfs = self.lfs_ref(path, cur.as_ref().unwrap())?;
+                            work.log.push(format!("K {path} (edited elsewhere, delete ignored)"));
+                            work.result(path, Status::Kept, cur, lfs, false);
+                        }
+                    }
+                }
+                PushChange::Rename { from, path, base, sha256, .. } => {
+                    let ing = self.ingest(path, sha256)?;
+                    let cur_from = work.oid(from);
+                    let cur_to = work.oid(path);
+                    match plan_rename(cur_from.as_deref(), cur_to.as_deref(), base) {
+                        RenamePlan::Move { to_cur_is_from, base_for_to } => {
+                            let from_entry = work.tree.remove(from);
+                            work.log.push(format!("R {from} -> {path}"));
+                            work.result(from, Status::Applied, None, None, true);
+                            if to_cur_is_from {
+                                // The old path was edited elsewhere: carry that
+                                // version to the new path, then merge.
+                                work.tree.insert(path.clone(), from_entry.expect("cur_from is some"));
+                            }
+                            self.resolve_upsert(&mut work, device, &stamp, path, base_for_to.as_deref(), ing)?;
+                        }
+                        RenamePlan::KeepFromAndCreate => {
+                            let lfs = self.lfs_ref(from, cur_from.as_ref().unwrap())?;
+                            work.log.push(format!("K {from} (edited elsewhere, rename kept a copy)"));
+                            work.result(from, Status::Kept, cur_from, lfs, false);
+                            self.resolve_upsert(&mut work, device, &stamp, path, None, ing)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !bypass_guard {
+            if let Some(trip) = guard::check(&self.guard, before.len(), deletes, truncated) {
+                return Err(self.quarantine(device, req, head.as_deref(), &before, &work, &trip.to_string())?);
+            }
+        }
+
+        let new_head = self.commit(head.as_deref(), &before, &work, device, req)?;
+        if let Some(h) = &new_head {
+            self.git.update_ref(MAIN_REF, h, head.as_deref())?;
+        }
+        self.cleanup_uploads(req)?;
+        Ok(PushResponse { head: new_head.or(head), results: work.results })
+    }
+
+    fn check_truncation(&self, path: &str, work: &Work, ing: &Ingested, out: &mut Vec<String>) -> Result<()> {
+        if !paths::is_note(path) {
+            return Ok(());
+        }
+        let Some(new) = &ing.text else { return Ok(()) };
+        if !guard::is_blank(new) {
+            return Ok(());
+        }
+        if let Some(cur) = work.oid(path) {
+            if cur != ing.oid && !guard::is_blank(&self.content_of(&cur)?) {
+                out.push(path.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_upsert(
+        &self,
+        work: &mut Work,
+        device: &str,
+        stamp: &str,
+        path: &str,
+        base: Option<&str>,
+        ing: Ingested,
+    ) -> Result<()> {
+        let cur = work.oid(path);
+        let mergeable = ing.text.is_some();
+        match plan_upsert(cur.as_deref(), base, &ing.oid, mergeable) {
+            UpsertPlan::Unchanged => work.result(path, Status::Unchanged, Some(ing.oid), ing.lfs, true),
+            UpsertPlan::Apply => {
+                work.set(path, &ing.oid);
+                work.log.push(format!("{} {path}", if cur.is_some() { "M" } else { "A" }));
+                work.result(path, Status::Applied, Some(ing.oid), ing.lfs, true);
+            }
+            UpsertPlan::Merge => {
+                let cur = cur.unwrap();
+                let ours = self.content_of(&cur)?;
+                let base_bytes = match base {
+                    Some(b) if store::is_git_oid(b) && self.git.blob_exists(b)? => self.content_of(b)?,
+                    _ => Vec::new(),
+                };
+                let theirs = ing.text.as_deref().unwrap();
+                let outcome = if paths::looks_like_text(&ours) && paths::looks_like_text(&base_bytes) {
+                    self.git.merge_file(&base_bytes, &ours, theirs)?
+                } else {
+                    MergeOutcome::Conflict
+                };
+                match outcome {
+                    MergeOutcome::Clean(merged) => {
+                        let oid = self.git.hash_bytes(&merged)?;
+                        let accepted = oid == ing.oid;
+                        work.set(path, &oid);
+                        work.log.push(format!("M {path} (merged)"));
+                        work.result(path, Status::Merged, Some(oid), None, accepted);
+                    }
+                    MergeOutcome::Conflict => self.add_conflict(work, device, stamp, path, cur, ing)?,
+                }
+            }
+            UpsertPlan::Conflict => self.add_conflict(work, device, stamp, path, cur.unwrap(), ing)?,
+        }
+        Ok(())
+    }
+
+    /// Keep the server's version at `path`; save the device's beside it.
+    fn add_conflict(&self, work: &mut Work, device: &str, stamp: &str, path: &str, cur: String, ing: Ingested) -> Result<()> {
+        let cp = conflict_path(path, device, stamp, |p| work.tree.contains_key(p));
+        work.set(&cp, &ing.oid);
+        work.log.push(format!("C {path} -> {cp}"));
+        let cur_lfs = self.lfs_ref(path, &cur)?;
+        work.result(path, Status::Conflict, Some(cur), cur_lfs, false);
+        // The copy holds the device's own bytes, but under a new name the
+        // device doesn't have yet, so it is reported as not accepted.
+        work.result(&cp, Status::ConflictCopy, Some(ing.oid), ing.lfs, false);
+        Ok(())
+    }
+
+    fn commit(
+        &self,
+        head: Option<&str>,
+        before: &Tree,
+        work: &Work,
+        device: &str,
+        req: &PushRequest,
+    ) -> Result<Option<String>> {
+        let mut set = Vec::new();
+        let mut remove = Vec::new();
+        for (p, e) in &work.tree {
+            if before.get(p) != Some(e) {
+                set.push((p.clone(), e.clone()));
+            }
+        }
+        for p in before.keys() {
+            if !work.tree.contains_key(p) {
+                remove.push(p.clone());
+            }
+        }
+        if set.is_empty() && remove.is_empty() {
+            return Ok(None);
+        }
+        let summary = req.message.clone().unwrap_or_else(|| {
+            let count = |prefix: &str| work.log.iter().filter(|l| l.starts_with(prefix)).count();
+            let mut parts = vec![];
+            for (prefix, word) in [("A ", "added"), ("M ", "changed"), ("D ", "deleted"), ("R ", "renamed"), ("C ", "conflicts")] {
+                let n = count(prefix);
+                if n > 0 {
+                    parts.push(format!("{n} {word}"));
+                }
+            }
+            format!("{device}: {}", parts.join(", "))
+        });
+        let message = format!("{summary}\n\n{}\n", work.log.join("\n"));
+        let email = format!("{}@vaultsync", store::file_key(device).to_lowercase());
+        self.git.commit_changes(head, &set, &remove, &message, &Author { name: device, email: &email })
+    }
+
+    // ---- quarantine ---------------------------------------------------------
+
+    fn quarantine(
+        &self,
+        device: &str,
+        req: &PushRequest,
+        head: Option<&str>,
+        before: &Tree,
+        work: &Work,
+        reason: &str,
+    ) -> Result<VaultError> {
+        let id = format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), store::file_key(device));
+        let mut req = req.clone();
+        req.message = Some(format!("{device}: accepted quarantined push {id}"));
+        let commit = self.commit(head, before, work, device, &req)?;
+        let rec = QuarantineRecord {
+            id: id.clone(),
+            device: device.to_string(),
+            created: store::now_rfc3339(),
+            reason: reason.to_string(),
+            commit: commit.clone(),
+            request: req,
+        };
+        if let Some(c) = &commit {
+            self.git.update_ref(&rec.refname(), c, None)?;
+        }
+        store::write_json(&self.layout.quarantine(&id), &rec)?;
+        self.stop_device(device, &format!("{reason}. Review with `vaultctl quarantine show {id}`."))?;
+        tracing::warn!(device, id, reason, "push quarantined");
+        Ok(VaultError::Quarantined { id, reason: reason.to_string() })
+    }
+
+    pub fn quarantined(&self) -> Result<Vec<QuarantineRecord>> {
+        store::list_quarantine(&self.layout)
+    }
+
+    pub fn quarantine_record(&self, id: &str) -> Result<QuarantineRecord> {
+        store::read_json(&self.layout.quarantine(id))?.ok_or_else(|| anyhow!("no quarantined push {id:?}"))
+    }
+
+    /// Applies a quarantined push to main as if the guard had not tripped.
+    pub fn accept_quarantine(&self, id: &str) -> VResult<PushResponse> {
+        let _lock = self.lock()?;
+        let rec = self.quarantine_record(id)?;
+        let resp = self.apply(&rec.device, &rec.request, true)?;
+        self.finish_quarantine(&rec, false)?;
+        Ok(resp)
+    }
+
+    /// Drops a quarantined push. The commit stays reachable at
+    /// refs/rejected/<id>, and the device is told to start over so it gets
+    /// back what it deleted.
+    pub fn reject_quarantine(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let rec = self.quarantine_record(id)?;
+        if let Some(c) = &rec.commit {
+            self.git.update_ref(&format!("refs/rejected/{id}"), c, None)?;
+        }
+        store::atomic_write(&self.layout.reset(&rec.device), id.as_bytes())?;
+        self.finish_quarantine(&rec, true)
+    }
+
+    fn finish_quarantine(&self, rec: &QuarantineRecord, remove_uploads: bool) -> Result<()> {
+        if rec.commit.is_some() {
+            self.git.delete_ref(&rec.refname())?;
+        }
+        std::fs::remove_file(self.layout.quarantine(&rec.id))?;
+        if remove_uploads {
+            self.cleanup_uploads(&rec.request)?;
+        }
+        if !self.quarantined()?.iter().any(|q| q.device == rec.device) {
+            self.resume_device(&rec.device)?;
+        }
+        Ok(())
+    }
+
+    // ---- uploads ------------------------------------------------------------
+
+    fn quarantined_shas(&self) -> Result<BTreeSet<String>> {
+        let mut s = BTreeSet::new();
+        for q in self.quarantined()? {
+            for c in q.request.changes {
+                if let PushChange::Upsert { sha256, .. } | PushChange::Rename { sha256, .. } = c {
+                    s.insert(sha256);
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    fn cleanup_uploads(&self, req: &PushRequest) -> Result<()> {
+        let keep = self.quarantined_shas()?;
+        for c in &req.changes {
+            if let PushChange::Upsert { sha256, .. } | PushChange::Rename { sha256, .. } = c {
+                if !keep.contains(sha256) {
+                    let _ = std::fs::remove_file(self.layout.upload(sha256));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes uploads older than `max_age` that no quarantined push needs.
+    pub fn prune_uploads(&self, max_age: std::time::Duration) -> Result<usize> {
+        let keep = self.quarantined_shas()?;
+        let mut n = 0;
+        for dir in [self.layout.uploads(), self.layout.upload_tmp()] {
+            for e in std::fs::read_dir(&dir)? {
+                let e = e?;
+                let meta = e.metadata()?;
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                let old = meta.modified()?.elapsed().map(|a| a > max_age).unwrap_or(false);
+                if old && !keep.contains(&name) {
+                    std::fs::remove_file(e.path())?;
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    // ---- import, export, checks ---------------------------------------------
+
+    /// Puts a file's bytes in the upload area and returns its sha256.
+    pub fn stage_upload_file(&self, src: &std::path::Path) -> Result<(String, u64)> {
+        let (sha, size) = store::sha256_file(src)?;
+        let dest = self.layout.upload(&sha);
+        if !dest.exists() {
+            let tmp = tempfile::NamedTempFile::new_in(self.layout.upload_tmp())?;
+            std::fs::copy(src, tmp.path())?;
+            tmp.persist(&dest)?;
+        }
+        Ok((sha, size))
+    }
+
+    /// Writes the tree at `rev` into `dest`, with attachments resolved from
+    /// LFS. Used for restores and for comparing against a vault copy.
+    pub fn export(&self, rev: &str, dest: &std::path::Path) -> Result<usize> {
+        let commit = self.git.resolve(rev)?.ok_or_else(|| anyhow!("unknown revision {rev}"))?;
+        let mut tree = self.git.ls_tree(Some(&commit))?;
+        tree.retain(|p, _| !paths::is_server_managed(p));
+        for (path, e) in &tree {
+            let out = dest.join(path);
+            std::fs::create_dir_all(out.parent().unwrap())?;
+            match self.lfs_ref(path, &e.oid)? {
+                Some(r) => {
+                    let obj = self.lfs_object(&r.oid).ok_or_else(|| anyhow!("LFS object for {path} is missing"))?;
+                    std::fs::copy(obj, &out)?;
+                }
+                None => std::fs::write(&out, self.git.cat_blob(&e.oid)?)?,
+            }
+        }
+        Ok(tree.len())
+    }
+
+    /// Checks repo integrity and that every LFS object HEAD needs is present
+    /// and matches its hash. Returns a list of problems.
+    pub fn check(&self) -> Result<Vec<String>> {
+        let mut problems = Vec::new();
+        if let Err(e) = self.git.fsck() {
+            problems.push(e.to_string());
+        }
+        for (path, e) in self.tree()? {
+            if let Some(r) = self.lfs_ref(&path, &e.oid)? {
+                match self.lfs_object(&r.oid) {
+                    None => problems.push(format!("{path}: LFS object {} missing", r.oid)),
+                    Some(p) => {
+                        let (sha, size) = store::sha256_file(&p)?;
+                        if sha != r.oid || size != r.size {
+                            problems.push(format!("{path}: LFS object {} is corrupt", r.oid));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(problems)
+    }
+}
+
+struct Work {
+    tree: Tree,
+    results: Vec<PushResult>,
+    log: Vec<String>,
+}
+
+impl Work {
+    fn oid(&self, path: &str) -> Option<String> {
+        self.tree.get(path).map(|e| e.oid.clone())
+    }
+
+    fn set(&mut self, path: &str, oid: &str) {
+        let mode = self.tree.get(path).map(|e| e.mode.clone()).unwrap_or_else(|| NEW_FILE_MODE.into());
+        self.tree.insert(path.to_string(), Entry { mode, oid: oid.to_string() });
+    }
+
+    fn result(&mut self, path: &str, status: Status, blob: Option<String>, lfs: Option<LfsRef>, accepted: bool) {
+        // A later step can change the same path (a rename's old path, a
+        // conflict copy): keep only the last word on each path.
+        self.results.retain(|r| r.path != path);
+        self.results.push(PushResult { path: path.to_string(), status, blob, lfs, accepted });
+    }
+}
+
+/// For tests and tools: the server's view of the files as path -> blob.
+pub fn tree_oids(tree: &Tree) -> BTreeMap<String, String> {
+    tree.iter().map(|(p, e)| (p.clone(), e.oid.clone())).collect()
+}
