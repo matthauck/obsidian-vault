@@ -47,7 +47,9 @@ export interface SyncReport {
   downloaded: string[];
   removed: string[];
   pushed: string[];
-  /** Conflict copies created on the server for this push. */
+  /** Notes that now hold git-style conflict markers. */
+  marked: string[];
+  /** Conflict copies (settings, attachments) created for this push. */
   conflicts: string[];
   head: string | null;
 }
@@ -99,7 +101,7 @@ export class SyncEngine {
 
   async sync(): Promise<SyncReport> {
     const st = await this.loadState();
-    const report: SyncReport = { downloaded: [], removed: [], pushed: [], conflicts: [], head: st.head };
+    const report: SyncReport = { downloaded: [], removed: [], pushed: [], marked: [], conflicts: [], head: st.head };
 
     const hello = await this.t.hello();
     if (hello.protocol !== PROTOCOL_VERSION) {
@@ -337,6 +339,7 @@ export class SyncEngine {
     }
     for (const r of resp.results) {
       if (r.status === "conflict_copy") report.conflicts.push(r.path);
+      if (r.status === "marked") report.marked.push(r.path);
       const mine = pushed.get(r.path);
       if (r.accepted && mine !== undefined) {
         if (r.blob === null) delete st.files[r.path];

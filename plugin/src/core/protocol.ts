@@ -40,7 +40,15 @@ export interface PushRequest {
   message?: string;
 }
 
-export type Status = "applied" | "unchanged" | "merged" | "kept" | "conflict" | "conflict_copy" | "moved";
+export type Status =
+  | "applied"
+  | "unchanged"
+  | "merged"
+  | "kept"
+  | "marked"
+  | "conflict"
+  | "conflict_copy"
+  | "moved";
 
 export interface PushResult {
   path: string;

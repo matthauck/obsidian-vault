@@ -2,7 +2,8 @@
 // random edits, inserts, deletes and renames, and sync in random order.
 // Checked:
 // 1. No text is lost: every line that was in any device's vault when that
-//    device started a sync is somewhere in the server's git history.
+//    device started a sync is somewhere in the server's git history (in a
+//    note, a conflict-marked note, or a conflict copy).
 // 2. Convergence: after everyone syncs twice more, every device holds
 //    exactly the server's files.
 // Set FUZZ_SEEDS / FUZZ_STEPS to run longer.
@@ -94,7 +95,7 @@ describe("fuzz", () => {
       if (process.env.FUZZ_VERBOSE) {
         const count = (re: RegExp) => (history.match(re) ?? []).length;
         console.log(
-          `seed ${seed}: ${seen.size} lines, ${count(/^M .*\(merged\)$/gm)} merges, ${count(/^C /gm)} conflict copies, ` +
+          `seed ${seed}: ${seen.size} lines, ${count(/^M .*\(merged\)$/gm)} merges, ${count(/^C /gm)} conflict copies, ${count(/^X /gm)} marked, ` +
             `${count(/^R /gm)} renames, ${count(/^F /gm)} edits followed renames, ${count(/^K /gm)} kept over delete`,
         );
       }
@@ -113,8 +114,6 @@ describe("fuzz", () => {
           expect(d.fs.get(p), `${d.name} ${p}`).toBe(server.git("cat-file", "blob", `main:${p}`));
         }
       }
-      // No conflict markers ever.
-      expect(history).not.toMatch(/^\+<<<<<<< /m);
     });
   }
 });

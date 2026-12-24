@@ -108,7 +108,7 @@ export class SettingsTab extends PluginSettingTab {
       .setName("Start over")
       .setDesc(
         "Forget what this device has synced. The next sync compares every file with the server: identical files are kept, " +
-          "different ones are sent up and kept as conflict copies. Nothing is deleted.",
+          "different ones are sent up and kept as conflicts (markers in notes, copies for other files). Nothing is deleted.",
       )
       .addButton((b) =>
         b.setButtonText("Start over").onClick(async () => {

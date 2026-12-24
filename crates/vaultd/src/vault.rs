@@ -553,11 +553,22 @@ impl Vault {
                 let theirs = ing.text.as_deref().unwrap();
                 let outcome =
                     if !paths::looks_like_text(&ours) || !paths::looks_like_text(&base_bytes) {
-                        MergeOutcome::Conflict
+                        MergeOutcome::Conflict(None)
                     } else if let Some(merged) = append_merge(&base_bytes, &ours, theirs) {
                         MergeOutcome::Clean(merged)
                     } else {
-                        self.git.merge_file(&base_bytes, &ours, theirs)?
+                        // Label each side with the device it came from.
+                        let ours_label = self
+                            .git
+                            .last_author(path)?
+                            .unwrap_or_else(|| "server".into());
+                        let ours_label = if ours_label == device {
+                            format!("{ours_label} (earlier)")
+                        } else {
+                            ours_label
+                        };
+                        self.git
+                            .merge_file(&base_bytes, &ours, theirs, &ours_label, device)?
                     };
                 match outcome {
                     MergeOutcome::Clean(merged) => {
@@ -567,7 +578,13 @@ impl Vault {
                         work.log.push(format!("M {path} (merged)"));
                         work.result(path, Status::Merged, Some(oid), None, accepted);
                     }
-                    MergeOutcome::Conflict => {
+                    MergeOutcome::Conflict(Some(marked)) if paths::takes_conflict_markers(path) => {
+                        let oid = self.git.hash_bytes(&marked)?;
+                        work.set(path, &oid);
+                        work.log.push(format!("X {path} (conflict markers)"));
+                        work.result(path, Status::Marked, Some(oid), None, false);
+                    }
+                    MergeOutcome::Conflict(_) => {
                         self.add_conflict(work, device, stamp, path, cur, ing)?
                     }
                 }
@@ -664,7 +681,8 @@ impl Vault {
                 ("M ", "changed"),
                 ("D ", "deleted"),
                 ("R ", "renamed"),
-                ("C ", "conflicts"),
+                ("C ", "conflict copies"),
+                ("X ", "conflicts marked"),
             ] {
                 let n = count(prefix);
                 if n > 0 {

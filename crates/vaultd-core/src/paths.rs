@@ -119,6 +119,13 @@ pub fn looks_like_text(bytes: &[u8]) -> bool {
     !bytes[..bytes.len().min(8000)].contains(&0)
 }
 
+/// Text files where a conflict is shown with git-style markers inside the
+/// file. Everything else (settings JSON, canvases, binaries) gets a
+/// conflict copy beside it, because markers would break it.
+pub fn takes_conflict_markers(path: &str) -> bool {
+    matches!(extension(path).as_deref(), Some("md" | "txt"))
+}
+
 /// Markdown files get the truncation guard.
 pub fn is_note(path: &str) -> bool {
     extension(path).as_deref() == Some("md")
@@ -165,6 +172,15 @@ mod tests {
         assert!(!r.is_lfs(".png"));
         assert!(!r.is_lfs("png"));
         assert!(r.gitattributes().contains("*.[pP][dD][fF] filter=lfs"));
+    }
+
+    #[test]
+    fn marker_files() {
+        assert!(takes_conflict_markers("Daily/a.md"));
+        assert!(takes_conflict_markers("notes.TXT"));
+        assert!(!takes_conflict_markers(".obsidian/app.json"));
+        assert!(!takes_conflict_markers("Board.canvas"));
+        assert!(!takes_conflict_markers("pic.png"));
     }
 
     #[test]

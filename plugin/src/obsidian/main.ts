@@ -158,13 +158,18 @@ export default class VaultSyncPlugin extends Plugin {
 
   private afterSync(r: SyncReport) {
     const time = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-    if (r.conflicts.length) {
-      this.setStatus("conflict", `Synced ${time}. Conflict copies: ${r.conflicts.join(", ")}`);
-      new Notice(
-        `Vault Sync: ${r.conflicts.length === 1 ? "a note was" : `${r.conflicts.length} notes were`} changed on two devices. ` +
-          `Both versions are kept:\n${r.conflicts.join("\n")}`,
-        15000,
+    const lines: string[] = [];
+    if (r.marked.length) {
+      lines.push(
+        `Changed on two devices; both versions are inside the note between <<<<<<< and >>>>>>> lines:\n${r.marked.join("\n")}`,
       );
+    }
+    if (r.conflicts.length) {
+      lines.push(`Changed on two devices; the other version was saved beside it:\n${r.conflicts.join("\n")}`);
+    }
+    if (lines.length) {
+      this.setStatus("conflict", `Synced ${time}. Conflicts: ${[...r.marked, ...r.conflicts].join(", ")}`);
+      new Notice(`Vault Sync: ${lines.join("\n\n")}`, 20000);
     } else {
       this.setStatus("synced", `Synced ${time}`);
     }

@@ -5,7 +5,8 @@ change kept in git.
 
 - **vaultd** (Rust, runs on the NAS) owns the vault as a git repo. Every
   sync from a device is one commit authored by that device. It merges
-  concurrent edits with git, keeps both versions when it can't, stores
+  concurrent edits with git; when it can't, a note gets git-style conflict
+  markers and other files get a copy beside them. It stores
   attachments in git-lfs and mirrors everything to a private GitHub repo.
 - **Vault Sync** (Obsidian plugin, iPhone and Mac) never runs git. It sends
   and receives files over HTTPS while Obsidian is open: on open, on

@@ -62,20 +62,40 @@ describe("sync", () => {
     expect(phone.fs.get("n.md")).toBe("ONE\ntwo\nthree\nfour\nFIVE\n");
   });
 
-  it("keeps both versions when the same lines change", async () => {
-    phone.fs.set("today.md", "plan\n");
+  it("marks a conflict inside the note when the same lines change", async () => {
+    phone.fs.set("today.md", "# Today\n\nplan\n\nend\n");
     await settle(phone, mac);
-    phone.fs.set("today.md", "plan from phone\n");
-    mac.fs.set("today.md", "plan from mac\n");
+    phone.fs.set("today.md", "# Today\n\nplan from phone\n\nend\n");
+    mac.fs.set("today.md", "# Today\n\nplan from mac\n\nend\n");
+    await phone.sync();
+    const r = await mac.sync();
+    expect(r.marked).toEqual(["today.md"]);
+    expect(r.conflicts).toEqual([]);
+    await phone.sync();
+    const want = "# Today\n\n<<<<<<< iPhone\nplan from phone\n=======\nplan from mac\n>>>>>>> laptop\n\nend\n";
+    for (const d of [phone, mac]) {
+      expect(d.fs.get("today.md")).toBe(want);
+      expect(Object.keys(d.fs.snapshot())).toEqual(["today.md"]);
+    }
+    // Resolving it is an ordinary edit.
+    mac.fs.set("today.md", "# Today\n\nplan from both\n\nend\n");
+    await settle(mac, phone);
+    expect(phone.fs.get("today.md")).toBe("# Today\n\nplan from both\n\nend\n");
+  });
+
+  it("keeps a copy beside a settings file changed on both", async () => {
+    phone.fs.set(".obsidian/app.json", '{"a":1}');
+    await settle(phone, mac);
+    phone.fs.set(".obsidian/app.json", '{"a":2}');
+    mac.fs.set(".obsidian/app.json", '{"a":3}');
     await phone.sync();
     const r = await mac.sync();
     expect(r.conflicts).toHaveLength(1);
-    const copy = r.conflicts[0];
-    expect(copy).toMatch(/^today \(conflict laptop \d{4}-\d\d-\d\d \d{4}\)\.md$/);
+    expect(r.conflicts[0]).toMatch(/^\.obsidian\/app \(conflict laptop .*\)\.json$/);
     await phone.sync();
     for (const d of [phone, mac]) {
-      expect(d.fs.get("today.md")).toBe("plan from phone\n");
-      expect(d.fs.get(copy)).toBe("plan from mac\n");
+      expect(d.fs.get(".obsidian/app.json")).toBe('{"a":2}');
+      expect(d.fs.get(r.conflicts[0])).toBe('{"a":3}');
     }
   });
 

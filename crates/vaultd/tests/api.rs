@@ -232,25 +232,79 @@ async fn same_note_different_parts_merges() {
 }
 
 #[tokio::test]
-async fn same_lines_make_a_conflict_copy() {
+async fn same_lines_in_a_note_get_conflict_markers() {
     let f = fixture();
-    f.put(&f.phone, "Daily/today.md", None, b"plan\n").await;
+    f.put(
+        &f.phone,
+        "Daily/today.md",
+        None,
+        b"# Today\n\nplan\n\nend\n",
+    )
+    .await;
     let base = f.blob("Daily/today.md");
     f.put(
         &f.phone,
         "Daily/today.md",
         Some(&base),
-        b"plan from phone\n",
+        b"# Today\n\nplan from phone\n\nend\n",
     )
     .await;
     let r = f
-        .put(&f.mac, "Daily/today.md", Some(&base), b"plan from mac\n")
+        .put(
+            &f.mac,
+            "Daily/today.md",
+            Some(&base),
+            b"# Today\n\nplan from mac\n\nend\n",
+        )
         .await;
-    assert_eq!(result(&r, "Daily/today.md")["status"], "conflict");
-    // First to the server keeps the path.
+    let res = result(&r, "Daily/today.md");
+    assert_eq!(res["status"], "marked");
+    assert_eq!(res["accepted"], false);
+    // Only the clashing lines are marked, labelled with each device; no copy.
     assert_eq!(
-        f.content("Daily/today.md").await.unwrap(),
-        b"plan from phone\n"
+        String::from_utf8(f.content("Daily/today.md").await.unwrap()).unwrap(),
+        "# Today\n\n<<<<<<< iPhone\nplan from phone\n=======\nplan from mac\n>>>>>>> laptop\n\nend\n"
+    );
+    assert_eq!(f.paths(), vec!["Daily/today.md"]);
+    assert!(f
+        .vault
+        .git
+        .log_line("main")
+        .unwrap()
+        .contains("1 conflicts marked"));
+}
+
+#[tokio::test]
+async fn same_device_label_is_told_apart() {
+    let f = fixture();
+    f.put(&f.phone, "a.md", None, b"x\n").await;
+    let base = f.blob("a.md");
+    f.put(&f.phone, "a.md", Some(&base), b"y\n").await;
+    // The same device pushing from a stale base (e.g. a restored state).
+    f.put(&f.phone, "a.md", Some(&base), b"z\n").await;
+    let text = String::from_utf8(f.content("a.md").await.unwrap()).unwrap();
+    assert!(
+        text.contains("<<<<<<< iPhone (earlier)") && text.contains(">>>>>>> iPhone"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn settings_files_get_a_conflict_copy_not_markers() {
+    let f = fixture();
+    f.put(&f.phone, ".obsidian/app.json", None, b"{\"a\": 1}\n")
+        .await;
+    let base = f.blob(".obsidian/app.json");
+    f.put(&f.phone, ".obsidian/app.json", Some(&base), b"{\"a\": 2}\n")
+        .await;
+    let r = f
+        .put(&f.mac, ".obsidian/app.json", Some(&base), b"{\"a\": 3}\n")
+        .await;
+    assert_eq!(result(&r, ".obsidian/app.json")["status"], "conflict");
+    // First to the server keeps the path; the other is beside it.
+    assert_eq!(
+        f.content(".obsidian/app.json").await.unwrap(),
+        b"{\"a\": 2}\n"
     );
     let copy = r["results"]
         .as_array()
@@ -260,14 +314,10 @@ async fn same_lines_make_a_conflict_copy() {
         .unwrap();
     let cp = copy["path"].as_str().unwrap();
     assert!(
-        cp.starts_with("Daily/today (conflict laptop ") && cp.ends_with(").md"),
+        cp.starts_with(".obsidian/app (conflict laptop ") && cp.ends_with(").json"),
         "{cp}"
     );
-    assert_eq!(f.content(cp).await.unwrap(), b"plan from mac\n");
-    // Never conflict markers in a note.
-    for p in f.paths() {
-        assert!(!String::from_utf8_lossy(&f.content(&p).await.unwrap()).contains("<<<<<<<"));
-    }
+    assert_eq!(f.content(cp).await.unwrap(), b"{\"a\": 3}\n");
 }
 
 #[tokio::test]
@@ -275,12 +325,16 @@ async fn both_create_same_path() {
     let f = fixture();
     f.put(&f.phone, "x.md", None, b"phone\n").await;
     let r = f.put(&f.mac, "x.md", None, b"mac\n").await;
-    assert_eq!(result(&r, "x.md")["status"], "conflict");
-    assert_eq!(f.paths().len(), 2);
-    // Same content from both: nothing to do.
-    let r = f.put(&f.mac, "x.md", None, b"phone\n").await;
-    assert_eq!(result(&r, "x.md")["status"], "unchanged");
-    assert_eq!(result(&r, "x.md")["accepted"], true);
+    assert_eq!(result(&r, "x.md")["status"], "marked");
+    assert_eq!(
+        f.content("x.md").await.unwrap(),
+        b"<<<<<<< iPhone\nphone\n=======\nmac\n>>>>>>> laptop\n"
+    );
+    // Same new file on both: nothing to do.
+    f.put(&f.phone, "y.md", None, b"same\n").await;
+    let r = f.put(&f.mac, "y.md", None, b"same\n").await;
+    assert_eq!(result(&r, "y.md")["status"], "unchanged");
+    assert_eq!(result(&r, "y.md")["accepted"], true);
 }
 
 #[tokio::test]

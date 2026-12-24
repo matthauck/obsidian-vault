@@ -26,7 +26,7 @@ token>`. Types are in `crates/vaultd-core/src/protocol.rs` (Rust) and
 1. **Hello.** Stop if the protocol differs or the device is stopped. If the
    server id changed or the server asks for a reset, forget local state
    (nothing is deleted; identical files are adopted, different ones are sent
-   up and become conflict copies).
+   up and become conflicts).
 2. **Scan.** List local files, hashing only those whose size or mtime moved.
 3. **Pull.** For each remote change: skip it if the device already has that
    blob or has its own edit or delete pending; otherwise download, check the
@@ -52,16 +52,31 @@ edit, and every 60 seconds while Obsidian is open.
 | Server already has the same content | Nothing to do | `unchanged` |
 | Same note, different parts | Three-way merge (`git merge-file`) against the base | `merged` |
 | Both only added text at the end (daily notes) | Base, then the server's addition, then the device's | `merged` |
-| Same lines changed | Server's version stays; the device's is saved as `Name (conflict <device> <yyyy-mm-dd hhmm>).md` | `conflict` + `conflict_copy` |
-| Both created the same new path | As above (no merge without a common base) | `conflict` |
+| Same lines changed in a note (`.md`, `.txt`) | Both versions inside the note between git-style markers, each labelled with its device | `marked` |
+| Both created the same new note | The whole of both versions between markers | `marked` |
+| Same lines changed in any other text file (settings JSON, canvases) | Server's version stays; the device's is saved beside it as `Name (conflict <device> <yyyy-mm-dd hhmm>).json` | `conflict` + `conflict_copy` |
 | Attachment or other binary changed on both | No merge; both kept as above | `conflict` |
 | Edited here, deleted elsewhere | The edit wins; the file comes back | `applied` |
 | Deleted here, edited elsewhere | The edit stays; the device downloads it again | `kept` |
 | Renamed here, edited elsewhere | The edit is merged into the file at its new name | `merged` |
 | Edited here, renamed (unchanged) elsewhere first | The edit is applied at the new name; old path is reported gone | `moved` |
 
-No conflict markers are ever written into a note, and every push is a
-commit, so any merge can be undone from history.
+A marked conflict looks like this, with only the clashing lines inside
+the markers:
+
+```
+<<<<<<< iPhone
+plan from phone
+=======
+plan from mac
+>>>>>>> laptop
+```
+
+The first label is the device whose version reached the server first.
+Search the vault for `<<<<<<<` to find unresolved ones; resolving one is an
+ordinary edit. Markers are never written into settings files, canvases or
+attachments, because they would break them. Every push is a commit, so any
+merge can be undone from history.
 
 ## Guards
 
@@ -89,8 +104,9 @@ files, and never overwrites a file that changed since the scan.
   server and never synced to devices, so a GitHub clone with git-lfs gets the
   real files.
 - Commits are authored by the device name. The message lists every path
-  (`A` added, `M` changed, `D` deleted, `R` renamed, `C` conflict copy,
-  `K` kept over a delete, `F` an edit that followed a rename).
+  (`A` added, `M` changed, `D` deleted, `R` renamed, `X` conflict
+  markers, `C` conflict copy, `K` kept over a delete, `F` an edit that
+  followed a rename).
 
 ## Not synced
 

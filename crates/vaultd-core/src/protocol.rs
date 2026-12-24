@@ -116,7 +116,11 @@ pub enum Status {
     /// The device deleted the file but another device edited it, so the edit
     /// was kept. The device must download it again.
     Kept,
-    /// Real conflict: the server's version stays at this path.
+    /// Real conflict in a note: both versions are in the note between
+    /// git-style markers. The device must download it.
+    Marked,
+    /// Real conflict in any other file: the server's version stays at this
+    /// path.
     Conflict,
     /// The device's version, saved beside the conflicting file.
     ConflictCopy,

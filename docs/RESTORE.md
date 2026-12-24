@@ -49,7 +49,8 @@ git --git-dir data/repo.git lfs fetch --all
 
 Then start vaultd on it and add the devices again. vaultd gives the
 restored repo a new server id, so devices see it and start over safely: identical files are kept
-as they are, and anything that differs is sent up and kept as a conflict copy.
+as they are, and anything that differs is sent up and kept as a conflict (markers in a
+note, a copy beside any other file).
 Nothing is deleted from a device.
 
 If the mirror is gone too, restore the `vaultd` dataset from a ZFS snapshot,

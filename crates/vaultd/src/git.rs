@@ -26,7 +26,9 @@ pub enum DiffEntry {
 
 pub enum MergeOutcome {
     Clean(Vec<u8>),
-    Conflict,
+    /// The merged text with git-style conflict markers, when git could
+    /// produce one.
+    Conflict(Option<Vec<u8>>),
 }
 
 pub struct Author<'a> {
@@ -216,6 +218,14 @@ impl Git {
         Ok(result)
     }
 
+    /// Who last changed `path` on main (the commit's author, a device name).
+    pub fn last_author(&self, path: &str) -> Result<Option<String>> {
+        let mut c = self.cmd();
+        c.args(["log", "-1", "--format=%an", MAIN_REF, "--", path]);
+        let s = self.ok_str(c, None)?;
+        Ok((!s.is_empty()).then_some(s))
+    }
+
     /// The last commit on main that touched `path`.
     pub fn last_commit_touching(&self, path: &str) -> Result<Option<String>> {
         let mut c = self.cmd();
@@ -268,7 +278,15 @@ impl Git {
 
     /// Three-way text merge. `ours` is the server's current content,
     /// `theirs` the device's.
-    pub fn merge_file(&self, base: &[u8], ours: &[u8], theirs: &[u8]) -> Result<MergeOutcome> {
+    /// `ours_label` and `theirs_label` name the two sides in the markers.
+    pub fn merge_file(
+        &self,
+        base: &[u8],
+        ours: &[u8],
+        theirs: &[u8],
+        ours_label: &str,
+        theirs_label: &str,
+    ) -> Result<MergeOutcome> {
         let tmp = tempfile::tempdir()?;
         let (b, o, t) = (
             tmp.path().join("base"),
@@ -280,13 +298,14 @@ impl Git {
         std::fs::write(&t, theirs)?;
         let mut c = Command::new("git");
         c.args(["merge-file", "-p", "--quiet"])
+            .args(["-L", ours_label, "-L", "base", "-L", theirs_label])
             .arg(&o)
             .arg(&b)
             .arg(&t);
         let out = self.run(c, None)?;
         match out.status.code() {
             Some(0) => Ok(MergeOutcome::Clean(out.stdout)),
-            Some(n) if n > 0 && n < 128 => Ok(MergeOutcome::Conflict),
+            Some(n) if n > 0 && n < 128 => Ok(MergeOutcome::Conflict(Some(out.stdout))),
             _ => bail!(
                 "git merge-file failed: {}",
                 String::from_utf8_lossy(&out.stderr)

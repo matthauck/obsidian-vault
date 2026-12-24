@@ -149,8 +149,8 @@ remove <name>` revokes one.
 3. Paste the `iPhone` token in Vault Sync's settings and press Check.
 4. Try to break it, then check nothing was lost:
    - edit the same note on both devices with the phone in airplane mode,
-     then reconnect: you should get a merge, or a conflict copy beside the
-     note;
+     then reconnect: you should get a clean merge, or both versions inside
+     the note between `<<<<<<<` and `>>>>>>>` lines;
    - force-quit Obsidian mid-sync, reopen;
    - rename a folder on one device while editing a note inside it on the
      other;
