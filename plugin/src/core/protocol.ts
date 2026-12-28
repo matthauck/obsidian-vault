@@ -12,6 +12,10 @@ export interface Hello {
   head: string | null;
   stopped: string | null;
   reset: boolean;
+  /** Largest file the server accepts (absent on older servers). */
+  max_upload_bytes?: number;
+  /** Something the owner should look at, e.g. a failing mirror. */
+  warning?: string;
 }
 
 export interface LfsRef {
@@ -36,6 +40,8 @@ export type PushChange =
 
 export interface PushRequest {
   protocol: number;
+  /** Random id, to ask for the outcome again if the response is lost. */
+  id?: string;
   changes: PushChange[];
   message?: string;
 }
@@ -56,6 +62,8 @@ export interface PushResult {
   blob: string | null;
   lfs?: LfsRef;
   accepted: boolean;
+  /** Blob id of what this device sent for the path. */
+  sent?: string;
 }
 
 export interface PushResponse {

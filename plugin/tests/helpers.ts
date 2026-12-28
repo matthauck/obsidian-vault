@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { SyncEngine, type EngineOptions } from "../src/core/engine";
-import { fetchClient, HttpTransport } from "../src/core/http";
+import { fetchClient, HttpTransport, OfflineError } from "../src/core/http";
+import type { PushRequest } from "../src/core/protocol";
 import { makeIgnore } from "../src/core/ignore";
-import { emptyState, type FileStat, type StateStore, type SyncState, type VaultFs } from "../src/core/types";
+import { emptyState, type FileStat, type StateStore, type SyncState, type Transport, type VaultFs } from "../src/core/types";
 
 const BIN = resolve(__dirname, "../../target/release");
 export const VAULTD = process.env.VAULTD_BIN ?? join(BIN, "vaultd");
@@ -17,6 +18,16 @@ export const VAULTCTL = process.env.VAULTCTL_BIN ?? join(BIN, "vaultctl");
 
 export const enc = (s: string): ArrayBuffer => new TextEncoder().encode(s).buffer as ArrayBuffer;
 export const dec = (b: ArrayBuffer): string => new TextDecoder().decode(b);
+
+/** A vault on a disk that ignores case, like the iPhone's and the Mac's. */
+export function ignoreCase(fs: MemFs) {
+  const real = (p: string) => [...fs.files.keys()].find((k) => k.toLowerCase() === p.toLowerCase()) ?? p;
+  const { stat, read, remove, write } = fs;
+  fs.stat = (p) => stat.call(fs, real(p));
+  fs.read = (p) => read.call(fs, real(p));
+  fs.remove = (p) => remove.call(fs, real(p));
+  fs.write = (p, d) => write.call(fs, real(p), d);
+}
 
 /** An in-memory vault. mtime is a counter so every write changes it. */
 export class MemFs implements VaultFs {
@@ -129,26 +140,80 @@ export class Server {
     });
   }
 
+  /** Stops vaultd and waits; gives the exit code (null if killed). */
+  async down(signal: NodeJS.Signals = "SIGTERM"): Promise<number | null> {
+    const proc = this.proc!;
+    const code = new Promise<number | null>((res) => proc.on("exit", res));
+    proc.kill(signal);
+    return code;
+  }
+
   stop() {
     this.proc?.kill();
     rmSync(this.dir, { recursive: true, force: true });
   }
 }
 
+/** The real transport, with a hook to lose requests or responses. */
+export class FlakyTransport implements Transport {
+  /** Called around each call; throw to simulate a dropped connection. */
+  fault: ((call: keyof Transport, when: "before" | "after") => void) | null = null;
+  constructor(private inner: Transport) {}
+
+  private async run<T>(call: keyof Transport, f: () => Promise<T>): Promise<T> {
+    this.fault?.(call, "before");
+    const r = await f();
+    this.fault?.(call, "after");
+    return r;
+  }
+  /** Lose the first `call`, before it is sent or after the server did it. */
+  loseNext(call: keyof Transport, when: "before" | "after") {
+    this.fault = (c, w) => {
+      if (c !== call || w !== when) return;
+      this.fault = null;
+      throw new OfflineError("connection lost");
+    };
+  }
+  /** Do something while `call`'s response is on its way. */
+  during(call: keyof Transport, act: () => void) {
+    this.fault = (c, w) => {
+      if (c !== call || w !== "after") return;
+      this.fault = null;
+      act();
+    };
+  }
+  hello = () => this.run("hello", () => this.inner.hello());
+  changes = (s: string | null) => this.run("changes", () => this.inner.changes(s));
+  downloadBlob = (o: string, n?: number) => this.run("downloadBlob", () => this.inner.downloadBlob(o, n));
+  downloadLfs = (o: string, n?: number) => this.run("downloadLfs", () => this.inner.downloadLfs(o, n));
+  missing = (s: string[]) => this.run("missing", () => this.inner.missing(s));
+  upload = (s: string, d: ArrayBuffer) => this.run("upload", () => this.inner.upload(s, d));
+  push = (r: PushRequest) => this.run("push", () => this.inner.push(r));
+  pushResult = (id: string) => this.run("pushResult", () => this.inner.pushResult(id));
+}
+
 export class Device {
   fs = new MemFs();
   store = new MemStore();
-  engine: SyncEngine;
+  engine!: SyncEngine;
+  net!: FlakyTransport;
+  private token: string;
   log: string[] = [];
 
   constructor(
     public name: string,
     server: Server,
-    opts: Partial<EngineOptions> = {},
+    private opts: Partial<EngineOptions> = {},
   ) {
-    const token = server.addDevice(name);
-    const t = new HttpTransport(server.url, token, fetchClient());
-    this.engine = new SyncEngine(this.fs, t, this.store, {
+    this.token = server.addDevice(name);
+    this.connect(server);
+  }
+
+  /** (Re)starts the app: a new engine that only knows the saved state. */
+  connect(server: Server, opts = this.opts) {
+    this.opts = opts;
+    this.net = new FlakyTransport(new HttpTransport(server.url, this.token, fetchClient()));
+    this.engine = new SyncEngine(this.fs, this.net, this.store, {
       isIgnored: makeIgnore(".obsidian"),
       log: (m) => this.log.push(m),
       ...opts,

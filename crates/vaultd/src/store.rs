@@ -6,6 +6,7 @@
 //! <data>/uploads/<sha256>          file bodies uploaded before a push
 //! <data>/devices.json              device names and token hashes (vaultctl)
 //! <data>/state/devices/<name>.json last seen / last push per device (vaultd)
+//! <data>/state/receipts/<name>.json  outcome of the device's last push
 //! <data>/state/mirror.json         last GitHub mirror result
 //! <data>/stopped/<name>            present while a device is stopped
 //! <data>/reset/<name>              device must start over on its next sync
@@ -18,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use vaultd_core::protocol::{LfsRef, PushRequest};
+use vaultd_core::protocol::{LfsRef, PushRequest, PushResponse};
 
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -57,6 +58,12 @@ impl Layout {
         self.root
             .join("state")
             .join("devices")
+            .join(format!("{}.json", file_key(name)))
+    }
+    pub fn receipt(&self, name: &str) -> PathBuf {
+        self.root
+            .join("state")
+            .join("receipts")
             .join(format!("{}.json", file_key(name)))
     }
     pub fn mirror_state(&self) -> PathBuf {
@@ -246,9 +253,10 @@ impl Registry {
         if self
             .devices
             .iter()
-            .any(|d| d.name.eq_ignore_ascii_case(name))
+            // (Names that differ only in punctuation would share state files.)
+            .any(|d| file_key(&d.name).eq_ignore_ascii_case(&file_key(name)))
         {
-            bail!("a device named {name:?} already exists");
+            bail!("a device named {name:?} (or too much like it) already exists");
         }
         let token = new_token();
         self.devices.push(DeviceRecord {
@@ -277,6 +285,14 @@ pub fn new_token() -> String {
 
 pub fn now_rfc3339() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
+/// What a device's last push did, kept so the device can ask again when the
+/// response never reached it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    pub id: String,
+    pub response: PushResponse,
 }
 
 // ---- quarantine -------------------------------------------------------------
@@ -343,6 +359,8 @@ mod tests {
         let mut reg = Registry::default();
         let t = reg.add("iPhone").unwrap();
         assert!(reg.add("iphone").is_err());
+        reg.add("My Mac").unwrap();
+        assert!(reg.add("my_mac").is_err());
         assert_eq!(reg.find_by_token(&t).unwrap().name, "iPhone");
         assert!(reg.find_by_token("nope").is_none());
     }

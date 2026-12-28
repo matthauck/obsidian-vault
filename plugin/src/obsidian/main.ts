@@ -6,7 +6,7 @@ import type { Hello } from "../core/protocol";
 import { binaryClient, ObsidianFs, PluginStateStore, requestUrlClient } from "./adapter";
 import { DEFAULT_SETTINGS, SettingsTab, type Settings } from "./settings";
 
-type Status = "setup" | "idle" | "syncing" | "synced" | "offline" | "conflict" | "stopped" | "error";
+type Status = "setup" | "idle" | "syncing" | "synced" | "offline" | "conflict" | "attention" | "stopped" | "error";
 
 const LABEL: Record<Status, string> = {
   setup: "⚙ Sync not set up",
@@ -15,6 +15,7 @@ const LABEL: Record<Status, string> = {
   synced: "✓ Synced",
   offline: "☁ Offline",
   conflict: "⚠ Conflict",
+  attention: "⚠ Synced, see details",
   stopped: "⛔ Sync stopped",
   error: "⚠ Sync error",
 };
@@ -30,6 +31,8 @@ export default class VaultSyncPlugin extends Plugin {
   /** Paths the engine just wrote, so their vault events don't trigger a sync. */
   private ourWrites = new Map<string, number>();
   private stopped = false;
+  /** Problems already shown, so each gets one notice, not one a minute. */
+  private shown = new Set<string>();
 
   override async onload() {
     await this.loadSettings();
@@ -93,6 +96,7 @@ export default class VaultSyncPlugin extends Plugin {
   }
 
   async resetSyncState() {
+    while (this.running) await this.running; // it would save the old state over ours
     await this.getEngine().resetState();
   }
 
@@ -101,7 +105,11 @@ export default class VaultSyncPlugin extends Plugin {
       const s = this.settings;
       const dir = `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
       this.engine = new SyncEngine(new ObsidianFs(this.app, s.syncConfigDir), this.transport(), new PluginStateStore(this.app, dir), {
-        isIgnored: makeIgnore(this.app.vault.configDir, s.extraIgnore.split("\n")),
+        isIgnored: makeIgnore(this.app.vault.configDir, s.extraIgnore.split("\n"), {
+          configDir: s.syncConfigDir,
+          pluginSettings: s.syncPluginSettings,
+        }),
+        scope: JSON.stringify([s.syncConfigDir, s.syncPluginSettings, s.extraIgnore]),
         log: (m) => console.log(`[vaultsync] ${m}`),
         onLocalWrite: (p) => this.ourWrites.set(p, Date.now()),
       });
@@ -167,9 +175,16 @@ export default class VaultSyncPlugin extends Plugin {
     if (r.conflicts.length) {
       lines.push(`Changed on two devices; the other version was saved beside it:\n${r.conflicts.join("\n")}`);
     }
+    const issues = [...r.problems.map((p) => `Not synced: ${p}`), ...(r.warning ? [r.warning] : [])];
+    const fresh = issues.filter((i) => !this.shown.has(i));
+    this.shown = new Set(issues);
+    if (fresh.length) new Notice(`Vault Sync: ${fresh.join("\n\n")}`, 20000);
+
     if (lines.length) {
       this.setStatus("conflict", `Synced ${time}. Conflicts: ${[...r.marked, ...r.conflicts].join(", ")}`);
       new Notice(`Vault Sync: ${lines.join("\n\n")}`, 20000);
+    } else if (issues.length) {
+      this.setStatus("attention", `Synced ${time}. ${issues.join(" ")}`);
     } else {
       this.setStatus("synced", `Synced ${time}`);
     }

@@ -190,13 +190,18 @@ impl Vault {
             .collect();
         let oids: Vec<&str> = entries.iter().filter_map(|(_, o)| o.as_deref()).collect();
         let mut sizes = self.git.blob_sizes(&oids)?.into_iter();
+        let mut lfs_refs = self.lfs_refs(
+            entries
+                .iter()
+                .filter_map(|(p, o)| o.as_deref().map(|o| (p.as_str(), o))),
+        )?;
         let mut changes = Vec::with_capacity(entries.len());
         for (path, oid) in entries {
             match oid {
                 None => changes.push(RemoteChange::Delete { path }),
                 Some(blob) => {
                     let size = sizes.next().unwrap_or(0);
-                    let lfs = self.lfs_ref(&path, &blob)?;
+                    let lfs = lfs_refs.remove(&path);
                     let size = lfs.as_ref().map(|l| l.size).unwrap_or(size);
                     changes.push(RemoteChange::Upsert {
                         path,
@@ -220,6 +225,20 @@ impl Vault {
             return Ok(None);
         }
         Ok(store::parse_lfs_pointer(&self.git.cat_blob(oid)?))
+    }
+
+    /// [`Self::lfs_ref`] for many files at once, by path.
+    fn lfs_refs<'a>(
+        &self,
+        files: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<BTreeMap<String, LfsRef>> {
+        let files: Vec<_> = files.filter(|(p, _)| self.lfs.is_lfs(p)).collect();
+        let oids: Vec<&str> = files.iter().map(|(_, o)| *o).collect();
+        Ok(files
+            .iter()
+            .zip(self.git.cat_blobs(&oids)?)
+            .filter_map(|((p, _), b)| Some((p.to_string(), store::parse_lfs_pointer(&b)?)))
+            .collect())
     }
 
     pub fn read_blob(&self, oid: &str) -> Result<Option<Vec<u8>>> {
@@ -299,9 +318,34 @@ impl Vault {
             return Err(VaultError::Stopped(reason));
         }
         let _lock = self.lock()?;
+        if let Some(id) = &req.id {
+            if let Some(done) = self.receipt(device, id)? {
+                return Ok(done); // the same push sent twice
+            }
+        }
         let resp = self.apply(device, req, false)?;
         self.touch_device(device, true)?;
         Ok(resp)
+    }
+
+    /// The response to push `id`, if that was the device's last push and it
+    /// is on main. Waits for a push still being applied.
+    pub fn push_result(&self, device: &str, id: &str) -> Result<Option<PushResponse>> {
+        let _lock = self.lock()?;
+        self.receipt(device, id)
+    }
+
+    fn receipt(&self, device: &str, id: &str) -> Result<Option<PushResponse>> {
+        let rec: Option<store::Receipt> = store::read_json(&self.layout.receipt(device))?;
+        let (Some(rec), Some(head)) = (rec.filter(|r| r.id == id), self.head()?) else {
+            return Ok(None);
+        };
+        // The receipt is written just before main moves, so it only counts
+        // once its commit is really there.
+        match &rec.response.head {
+            Some(h) if self.git.is_ancestor(h, &head).unwrap_or(false) => Ok(Some(rec.response)),
+            _ => Ok(None),
+        }
     }
 
     fn validate(&self, req: &PushRequest) -> VResult<()> {
@@ -394,8 +438,12 @@ impl Vault {
                     path, base, sha256, ..
                 } => {
                     let ing = self.ingest(path, sha256)?;
-                    self.check_truncation(path, &work, &ing, &mut truncated)?;
+                    let (was, sent) = (work.oid(path), ing.oid.clone());
                     self.resolve_upsert(&mut work, device, &stamp, path, base.as_deref(), ing)?;
+                    work.mark_sent(path, sent);
+                    if self.emptied(path, was.as_deref(), &work)? {
+                        truncated.push(path.clone());
+                    }
                 }
                 PushChange::Delete { path, base } => {
                     let cur = work.oid(path);
@@ -425,6 +473,7 @@ impl Vault {
                     ..
                 } => {
                     let ing = self.ingest(path, sha256)?;
+                    let sent = ing.oid.clone();
                     let cur_from = work.oid(from);
                     let cur_to = work.oid(path);
                     match plan_rename(cur_from.as_deref(), cur_to.as_deref(), base) {
@@ -454,9 +503,13 @@ impl Vault {
                             let lfs = self.lfs_ref(from, cur_from.as_ref().unwrap())?;
                             work.log
                                 .push(format!("K {from} (edited elsewhere, rename kept a copy)"));
-                            work.result(from, Status::Kept, cur_from, lfs, false);
+                            work.result(from, Status::Kept, cur_from.clone(), lfs, false);
                             self.resolve_upsert(&mut work, device, &stamp, path, None, ing)?;
                         }
+                    }
+                    work.mark_sent(path, sent);
+                    if self.emptied(path, cur_from.as_deref(), &work)? {
+                        truncated.push(path.clone());
                     }
                 }
             }
@@ -476,36 +529,35 @@ impl Vault {
         }
 
         let new_head = self.commit(head.as_deref(), &before, &work, device, req)?;
+        let resp = PushResponse {
+            head: new_head.clone().or(head.clone()),
+            results: work.results,
+        };
+        if let Some(id) = &req.id {
+            store::write_json(
+                &self.layout.receipt(device),
+                &store::Receipt {
+                    id: id.clone(),
+                    response: resp.clone(),
+                },
+            )?;
+        }
         if let Some(h) = &new_head {
             self.git.update_ref(MAIN_REF, h, head.as_deref())?;
         }
         self.cleanup_uploads(req)?;
-        Ok(PushResponse {
-            head: new_head.or(head),
-            results: work.results,
-        })
+        Ok(resp)
     }
 
-    fn check_truncation(
-        &self,
-        path: &str,
-        work: &Work,
-        ing: &Ingested,
-        out: &mut Vec<String>,
-    ) -> Result<()> {
-        if !paths::is_note(path) {
-            return Ok(());
-        }
-        let Some(new) = &ing.text else { return Ok(()) };
-        if !guard::is_blank(new) {
-            return Ok(());
-        }
-        if let Some(cur) = work.oid(path) {
-            if cur != ing.oid && !guard::is_blank(&self.content_of(&cur)?) {
-                out.push(path.to_string());
-            }
-        }
-        Ok(())
+    /// True if a note that held `was` is now blank at `path`.
+    fn emptied(&self, path: &str, was: Option<&str>, work: &Work) -> Result<bool> {
+        let (Some(was), Some(now)) = (was, work.oid(path)) else {
+            return Ok(false);
+        };
+        Ok(paths::is_note(path)
+            && was != now
+            && guard::is_blank(&self.content_of(&now)?)
+            && !guard::is_blank(&self.content_of(was)?))
     }
 
     fn resolve_upsert(
@@ -544,18 +596,25 @@ impl Vault {
             UpsertPlan::Merge => {
                 let cur = cur.unwrap();
                 let ours = self.content_of(&cur)?;
-                let base_bytes = match base {
+                let known_base = match base {
                     Some(b) if store::is_git_oid(b) && self.git.blob_exists(b)? => {
-                        self.content_of(b)?
+                        Some(self.content_of(b)?)
                     }
-                    _ => Vec::new(),
+                    _ => None,
                 };
+                let has_base = known_base.is_some();
+                let base_bytes = known_base.unwrap_or_default();
                 let theirs = ing.text.as_deref().unwrap();
                 let outcome =
                     if !paths::looks_like_text(&ours) || !paths::looks_like_text(&base_bytes) {
                         MergeOutcome::Conflict(None)
                     } else if let Some(merged) = append_merge(&base_bytes, &ours, theirs) {
                         MergeOutcome::Clean(merged)
+                    } else if let Some(fuller) = (!has_base && paths::takes_conflict_markers(path))
+                        .then(|| fuller_version(&ours, theirs))
+                        .flatten()
+                    {
+                        MergeOutcome::Clean(fuller)
                     } else {
                         // Label each side with the device it came from.
                         let ours_label = self
@@ -891,15 +950,15 @@ impl Vault {
         if let Err(e) = self.git.fsck() {
             problems.push(e.to_string());
         }
-        for (path, e) in self.tree()? {
-            if let Some(r) = self.lfs_ref(&path, &e.oid)? {
-                match self.lfs_object(&r.oid) {
-                    None => problems.push(format!("{path}: LFS object {} missing", r.oid)),
-                    Some(p) => {
-                        let (sha, size) = store::sha256_file(&p)?;
-                        if sha != r.oid || size != r.size {
-                            problems.push(format!("{path}: LFS object {} is corrupt", r.oid));
-                        }
+        let tree = self.tree()?;
+        let files = tree.iter().map(|(p, e)| (p.as_str(), e.oid.as_str()));
+        for (path, r) in self.lfs_refs(files)? {
+            match self.lfs_object(&r.oid) {
+                None => problems.push(format!("{path}: LFS object {} missing", r.oid)),
+                Some(p) => {
+                    let (sha, size) = store::sha256_file(&p)?;
+                    if sha != r.oid || size != r.size {
+                        problems.push(format!("{path}: LFS object {} is corrupt", r.oid));
                     }
                 }
             }
@@ -951,7 +1010,15 @@ impl Work {
             blob,
             lfs,
             accepted,
+            sent: None,
         });
+    }
+
+    /// Records what the device sent for `path` (see [`PushResult::sent`]).
+    fn mark_sent(&mut self, path: &str, oid: String) {
+        if let Some(r) = self.results.iter_mut().find(|r| r.path == path) {
+            r.sent = Some(oid);
+        }
     }
 }
 
@@ -970,6 +1037,13 @@ pub fn append_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> 
     {
         return None;
     }
+    // One side already has all of the other's text: nothing to add.
+    if theirs.starts_with(ours) {
+        return Some(theirs.to_vec());
+    }
+    if ours.starts_with(theirs) {
+        return Some(ours.to_vec());
+    }
     let mut out = ours.to_vec();
     if !out.ends_with(b"\n") {
         out.push(b'\n');
@@ -977,6 +1051,27 @@ pub fn append_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> 
     let tail = &theirs[base.len()..];
     out.extend_from_slice(tail);
     Some(out)
+}
+
+/// For two versions of a note with no common base (a device that started
+/// over, or a restored server): if every line of one is in the other, in
+/// order, the fuller one loses nothing, so no conflict is needed.
+pub fn fuller_version(ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    fn contains(all: &[u8], part: &[u8]) -> bool {
+        let part = part.strip_suffix(b"\n").unwrap_or(part);
+        let mut lines = all.split(|b| *b == b'\n');
+        guard::is_blank(part)
+            || part
+                .split(|b| *b == b'\n')
+                .all(|want| lines.any(|have| have == want))
+    }
+    if contains(ours, theirs) {
+        Some(ours.to_vec())
+    } else if contains(theirs, ours) {
+        Some(theirs.to_vec())
+    } else {
+        None
+    }
 }
 
 /// For tests and tools: the server's view of the files as path -> blob.

@@ -31,6 +31,10 @@ enum Cmd {
         /// Name recorded as the commit's author.
         #[arg(long, default_value = "import")]
         device: String,
+        /// Also take other plugins' settings (data.json), which often hold
+        /// tokens. Matches the plugin's "Sync other plugins' settings".
+        #[arg(long)]
+        plugin_settings: bool,
     },
     /// Compare a folder with the server's files (after an import or a first
     /// sync). Exits non-zero on any difference.
@@ -38,6 +42,9 @@ enum Cmd {
         folder: PathBuf,
         #[arg(long, default_value = "main")]
         rev: String,
+        /// Also compare other plugins' settings (data.json).
+        #[arg(long)]
+        plugin_settings: bool,
     },
     /// Write the files at a revision into a new folder (for restores).
     Export {
@@ -95,8 +102,16 @@ fn main() -> Result<()> {
             Vault::init(&cli.data)?;
             println!("Created a vault repo in {}", cli.data.display());
         }
-        Cmd::Import { folder, device } => import(&Vault::open(&cli.data)?, &folder, &device)?,
-        Cmd::Verify { folder, rev } => verify(&Vault::open(&cli.data)?, &folder, &rev)?,
+        Cmd::Import {
+            folder,
+            device,
+            plugin_settings,
+        } => import(&Vault::open(&cli.data)?, &folder, &device, plugin_settings)?,
+        Cmd::Verify {
+            folder,
+            rev,
+            plugin_settings,
+        } => verify(&Vault::open(&cli.data)?, &folder, &rev, plugin_settings)?,
         Cmd::Export { dest, rev } => {
             if dest.exists() && std::fs::read_dir(&dest)?.next().is_some() {
                 bail!("{} is not empty", dest.display());
@@ -130,18 +145,18 @@ fn main() -> Result<()> {
 }
 
 /// Files of a vault folder that vaultd should hold, as relative paths.
-fn vault_files(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, PathBuf>) -> Result<()> {
+fn vault_files(folder: &Path, plugin_settings: bool) -> Result<BTreeMap<String, PathBuf>> {
+    fn walk(root: &Path, dir: &Path, ps: bool, out: &mut BTreeMap<String, PathBuf>) -> Result<()> {
         for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
             let e = e?;
             let p = e.path();
             let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-            if skip(&rel) {
+            if skip(&rel, ps) {
                 continue;
             }
             let ft = e.file_type()?;
             if ft.is_dir() {
-                walk(root, &p, out)?;
+                walk(root, &p, ps, out)?;
             } else if ft.is_file() {
                 out.insert(rel, p);
             }
@@ -149,12 +164,21 @@ fn vault_files(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
         Ok(())
     }
     let mut out = BTreeMap::new();
-    walk(folder, folder, &mut out)?;
+    walk(folder, folder, plugin_settings, &mut out)?;
     Ok(out)
 }
 
 /// The same default ignore rules the plugin uses (plugin/src/core/ignore.ts).
-fn skip(rel: &str) -> bool {
+fn skip(rel: &str, plugin_settings: bool) -> bool {
+    if let Some((id, "data.json")) = rel
+        .strip_prefix(".obsidian/plugins/")
+        .and_then(|r| r.split_once('/'))
+    {
+        // BRAT's settings hold a GitHub token.
+        if !plugin_settings || id == "obsidian42-brat" {
+            return true;
+        }
+    }
     let name = rel.rsplit('/').next().unwrap_or(rel);
     if matches!(name, ".DS_Store" | "Thumbs.db" | ".git" | ".trash") || name.ends_with(".icloud") {
         return true;
@@ -176,8 +200,8 @@ fn skip(rel: &str) -> bool {
         || rel.starts_with(".obsidian/plugins/vaultsync/")
 }
 
-fn import(vault: &Vault, folder: &Path, device: &str) -> Result<()> {
-    let files = vault_files(folder)?;
+fn import(vault: &Vault, folder: &Path, device: &str, plugin_settings: bool) -> Result<()> {
+    let files = vault_files(folder, plugin_settings)?;
     let tree = vault.tree()?;
     let mut changes = Vec::new();
     for (rel, path) in &files {
@@ -192,6 +216,7 @@ fn import(vault: &Vault, folder: &Path, device: &str) -> Result<()> {
     }
     let req = PushRequest {
         protocol: PROTOCOL_VERSION,
+        id: None,
         changes,
         message: Some(format!(
             "Import {} files from {}",
@@ -213,11 +238,11 @@ fn import(vault: &Vault, folder: &Path, device: &str) -> Result<()> {
     Ok(())
 }
 
-fn verify(vault: &Vault, folder: &Path, rev: &str) -> Result<()> {
+fn verify(vault: &Vault, folder: &Path, rev: &str, plugin_settings: bool) -> Result<()> {
     let tmp = tempfile_dir()?;
     vault.export(rev, &tmp)?;
-    let server = vault_files(&tmp)?;
-    let local = vault_files(folder)?;
+    let server = vault_files(&tmp, plugin_settings)?;
+    let local = vault_files(folder, plugin_settings)?;
     let mut bad = 0;
     for (rel, p) in &local {
         match server.get(rel) {

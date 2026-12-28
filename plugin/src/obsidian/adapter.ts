@@ -130,13 +130,18 @@ export class PluginStateStore implements StateStore {
 
   async load(): Promise<SyncState | null> {
     const a = this.app.vault.adapter;
-    if (!(await a.exists(this.path))) return null;
-    try {
-      const s = JSON.parse(await a.read(this.path)) as SyncState;
-      return s.version === 1 ? { ...emptyState(), ...s } : null;
-    } catch {
-      return null;
+    // save() can be cut off between its remove and rename; then the complete
+    // new state is still in the temporary file.
+    for (const path of [this.path, this.path + ".tmp"]) {
+      try {
+        if (!(await a.exists(path))) continue;
+        const s = JSON.parse(await a.read(path)) as SyncState;
+        if (s.version === 1) return { ...emptyState(), ...s };
+      } catch (e) {
+        console.warn(`[vaultsync] can't read ${path}`, e);
+      }
     }
+    return null;
   }
 
   async save(state: SyncState): Promise<void> {
@@ -171,7 +176,7 @@ export function binaryClient(serverUrl: string): HttpClient {
   if (!serverUrl.startsWith("https://")) return requestUrlClient;
   return {
     async request(req) {
-      const r = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body });
+      const r = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body, signal: req.signal });
       return { status: r.status, text: () => r.text(), arrayBuffer: () => r.arrayBuffer() };
     },
   };

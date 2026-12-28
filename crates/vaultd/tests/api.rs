@@ -574,22 +574,95 @@ async fn quarantine_accept_applies_it() {
 }
 
 #[tokio::test]
-async fn emptying_a_note_is_quarantined() {
+async fn emptying_several_notes_is_quarantined() {
     let f = fixture();
-    f.put(&f.phone, "big.md", None, b"lots of words\n").await;
-    let base = f.blob("big.md");
-    let h = f.upload(&f.phone, b"").await;
-    let (s, v) = f
-        .push(
-            &f.phone,
-            json!([{"op":"upsert","path":"big.md","base":base,"sha256":h,"size":0}]),
-        )
-        .await;
+    let empty = f.upload(&f.phone, b"").await;
+    let mut changes = vec![];
+    for p in ["a.md", "b.md", "c.md"] {
+        f.put(&f.phone, p, None, format!("words in {p}\n").as_bytes())
+            .await;
+        changes.push(json!({"op":"upsert","path":p,"base":f.blob(p),"sha256":empty,"size":0}));
+    }
+    f.upload(&f.phone, b"").await;
+    let (s, v) = f.push(&f.phone, json!(changes)).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert!(v["message"].as_str().unwrap().contains("empty notes"));
-    // An empty new note is fine.
+    // Clearing one note is an ordinary edit, and so is an empty new note.
+    let base = f.blob("a.md");
+    let r = f.put(&f.mac, "a.md", Some(&base), b"").await;
+    assert_eq!(result(&r, "a.md")["status"], "applied");
     let r = f.put(&f.mac, "blank.md", None, b"").await;
     assert_eq!(result(&r, "blank.md")["status"], "applied");
+    // A blank note from a device that knows no base never wins.
+    let r = f.put(&f.mac, "b.md", None, b"\n").await;
+    assert_eq!(result(&r, "b.md")["accepted"], false);
+    assert_eq!(f.content("b.md").await.unwrap(), b"words in b.md\n");
+}
+
+#[tokio::test]
+async fn a_push_can_be_asked_for_again() {
+    let f = fixture();
+    let h = f.upload(&f.phone, b"hi\n").await;
+    let req = json!({"protocol": 1, "id": "abc", "changes":
+        [{"op":"upsert","path":"a.md","base":null,"sha256":h,"size":3}]});
+    let (s, first) = f.json(&f.phone, "POST", "/api/v1/push", req.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let get = |tok: String, id: &'static str| {
+        let f = &f;
+        async move {
+            f.json(&tok, "GET", &format!("/api/v1/push/{id}"), json!(null))
+                .await
+        }
+    };
+    assert_eq!(
+        get(f.phone.clone(), "abc").await,
+        (StatusCode::OK, first.clone())
+    );
+    assert_eq!(get(f.phone.clone(), "other").await.0, StatusCode::NOT_FOUND);
+    // Another device's pushes are not its business.
+    assert_eq!(get(f.mac.clone(), "abc").await.0, StatusCode::NOT_FOUND);
+    // Sent twice, applied once (the upload is gone by now).
+    let (s, again) = f.json(&f.phone, "POST", "/api/v1/push", req).await;
+    assert_eq!((s, again), (StatusCode::OK, first));
+}
+
+#[test]
+fn fuller_version_rules() {
+    use vaultd::vault::fuller_version;
+    let v = |a: &[u8], b: &[u8]| fuller_version(a, b);
+    assert_eq!(v(b"a\nb\n", b"a\nx\nb\n").unwrap(), b"a\nx\nb\n");
+    assert_eq!(v(b"a\nx\nb\n", b"a\nb").unwrap(), b"a\nx\nb\n");
+    assert_eq!(v(b"text\n", b"").unwrap(), b"text\n");
+    assert_eq!(v(b"", b"text\n").unwrap(), b"text\n");
+    assert!(v(b"a\nb\n", b"b\na\n").is_none());
+    assert!(v(b"a\n", b"b\n").is_none());
+}
+
+#[test]
+fn cat_blobs_and_maintenance_keep_every_object() {
+    let f = fixture();
+    let git = &f.vault.git;
+    let bodies: [&[u8]; 4] = [b"one\n", b"", b"no newline", b"\n\nblob 3\n\0x"];
+    let oids: Vec<String> = bodies.iter().map(|b| git.hash_bytes(b).unwrap()).collect();
+    let refs: Vec<&str> = oids.iter().map(String::as_str).collect();
+    // Unreachable objects survive (gc.auto=1 forces packing).
+    git.config_set("gc.auto", "1").unwrap();
+    git.maintain().unwrap();
+    assert_eq!(git.cat_blobs(&refs).unwrap(), bodies);
+}
+
+#[tokio::test]
+async fn a_failing_mirror_is_reported() {
+    use vaultd::mirror::{behind, overdue, push, MirrorConfig};
+    let f = fixture();
+    assert!(overdue(&f.vault).unwrap().is_none());
+    let bad = MirrorConfig {
+        remote: "/nonexistent/repo.git".into(),
+        ssh_key: None,
+    };
+    assert!(push(&f.vault, &bad).is_err());
+    assert!(overdue(&f.vault).unwrap().unwrap().contains("never"));
+    assert!(behind(&f.vault).unwrap());
 }
 
 #[tokio::test]
@@ -627,6 +700,24 @@ async fn upload_rules() {
         )
         .await;
     assert_eq!(v["missing"].as_array().unwrap().len(), 0);
+    // The size limit holds for streamed bodies.
+    let small = ServerConfig {
+        max_upload_bytes: 10,
+        ..Default::default()
+    };
+    let app = router(AppState::new(f.vault.clone()), &small);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/upload/{}", sha(b"eleven byte")))
+                .header("authorization", format!("Bearer {}", f.phone))
+                .body(Body::from("eleven byte"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     // Push without upload.
     let (s, v) = f
         .push(
@@ -863,6 +954,15 @@ fn append_merge_rules() {
     assert!(append_merge(b"", b"x\n", b"y\n").is_none());
     assert_eq!(
         append_merge(b"a\n", b"a\nb", b"a\nc\n").unwrap(),
+        b"a\nb\nc\n"
+    );
+    // One side already includes the other.
+    assert_eq!(
+        append_merge(b"a\n", b"a\nb\n", b"a\nb\nc\n").unwrap(),
+        b"a\nb\nc\n"
+    );
+    assert_eq!(
+        append_merge(b"a\n", b"a\nb\nc\n", b"a\nb\n").unwrap(),
         b"a\nb\nc\n"
     );
     assert!(append_merge(b"a\n", b"x\n", b"a\nc\n").is_none());

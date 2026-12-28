@@ -240,6 +240,55 @@ impl Git {
         self.ok(c, None)
     }
 
+    /// Contents of many blobs with one git process.
+    pub fn cat_blobs(&self, oids: &[&str]) -> Result<Vec<Vec<u8>>> {
+        if oids.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut c = self.cmd();
+        c.args(["cat-file", "--batch"]);
+        let input = oids.iter().map(|o| format!("{o}\n")).collect::<String>();
+        let out = self.ok(c, Some(input.as_bytes()))?;
+        let mut rest = &out[..];
+        let mut blobs = Vec::with_capacity(oids.len());
+        for oid in oids {
+            // "<oid> blob <size>\n<content>\n"
+            let nl = rest
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or_else(|| anyhow!("cat-file --batch ended early at {oid}"))?;
+            let head = std::str::from_utf8(&rest[..nl])?;
+            let size: usize = head
+                .rsplit(' ')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow!("bad cat-file header {head:?}"))?;
+            let body = rest
+                .get(nl + 1..nl + 1 + size)
+                .ok_or_else(|| anyhow!("cat-file --batch cut short at {oid}"))?;
+            blobs.push(body.to_vec());
+            rest = rest.get(nl + 2 + size..).unwrap_or(&[]);
+        }
+        Ok(blobs)
+    }
+
+    /// Packs loose objects once there are many. Never drops anything: the
+    /// options are given here because a repo cloned from the mirror doesn't
+    /// have the settings `init_bare` writes.
+    pub fn maintain(&self) -> Result<()> {
+        let mut c = self.cmd();
+        for opt in [
+            "gc.pruneExpire=never",
+            "gc.reflogExpire=never",
+            "gc.reflogExpireUnreachable=never",
+            "gc.autoDetach=false",
+        ] {
+            c.args(["-c", opt]);
+        }
+        c.args(["gc", "--auto", "--quiet"]);
+        self.ok(c, None).map(|_| ())
+    }
+
     pub fn blob_exists(&self, oid: &str) -> Result<bool> {
         let mut c = self.cmd();
         c.args(["cat-file", "-e"]).arg(format!("{oid}^{{blob}}"));

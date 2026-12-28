@@ -205,10 +205,8 @@ describe("sync", () => {
     await server.start();
     expect(new URL(server.url).port).not.toBe(""); // new port
     void port;
-    const t = (phone.engine as unknown as { t: { base: string } }).t;
-    t.base = server.url + "/api/v1";
-    const t2 = (mac.engine as unknown as { t: { base: string } }).t;
-    t2.base = server.url + "/api/v1";
+    phone.connect(server);
+    mac.connect(server);
     await settle(phone, mac);
     expect(mac.fs.get("a.md")).toBe("1\n");
   });

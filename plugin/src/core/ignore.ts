@@ -3,7 +3,26 @@
 
 export const PLUGIN_ID = "vaultsync";
 
-export function makeIgnore(configDir: string, extra: string[] = []): (path: string) => boolean {
+/** Its settings hold a GitHub token, so they never leave the device. */
+const BRAT_ID = "obsidian42-brat";
+
+/** Why the server would refuse this path, or null if it is fine. Mirrors
+ *  `validate` in crates/vaultd-core/src/paths.rs. */
+export function invalidPath(path: string): string | null {
+  if (/[\\\0\n\r]/.test(path)) return "its name has a backslash or line break";
+  if (new TextEncoder().encode(path).length > 1024) return "its path is too long";
+  return null;
+}
+
+export interface IgnoreOptions {
+  /** Sync the settings folder at all. */
+  configDir?: boolean;
+  /** Sync other plugins' data.json. */
+  pluginSettings?: boolean;
+}
+
+export function makeIgnore(configDir: string, extra: string[] = [], opts: IgnoreOptions = {}): (path: string) => boolean {
+  const { configDir: syncConfig = true, pluginSettings = false } = opts;
   const cfg = configDir.replace(/\/+$/, "");
   const perDevice = new Set([
     `${cfg}/workspace.json`,
@@ -22,10 +41,16 @@ export function makeIgnore(configDir: string, extra: string[] = []): (path: stri
     for (let i = 0; i < parts.length; i++) {
       if (parts[i].startsWith(".") && !(i === 0 && parts[0] === cfg && parts.length > 1)) return true;
     }
+    // (Must be ignored, not just unlisted: files that vanish from the listing
+    // would be sent as deletes.)
+    if (!syncConfig && path.startsWith(`${cfg}/`)) return true;
     if (perDevice.has(path)) return true;
     if (path.startsWith(`${cfg}/cache/`) || path === `${cfg}/cache`) return true;
     // This plugin's own folder holds the device token and sync state.
     if (path.startsWith(`${cfg}/plugins/${PLUGIN_ID}/`)) return true;
+    // Other plugins keep their settings, often with tokens, in data.json.
+    const own = path.startsWith(`${cfg}/plugins/`) ? parts.slice(cfg.split("/").length + 1) : [];
+    if (own.length === 2 && own[1] === "data.json" && (!pluginSettings || own[0] === BRAT_ID)) return true;
     return extraRes.some((re) => re.test(path));
   };
 }

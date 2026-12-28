@@ -10,6 +10,9 @@ pub struct GuardConfig {
     /// ...but the fraction rule only applies from this many deletes up, so a
     /// tiny vault can still delete a few files.
     pub fraction_min_deletes: usize,
+    /// Emptying more notes than this in one push trips the guard. Clearing a
+    /// note or two is an ordinary edit (and stays in history).
+    pub max_emptied: usize,
 }
 
 impl Default for GuardConfig {
@@ -18,6 +21,7 @@ impl Default for GuardConfig {
             max_deletes: 20,
             max_delete_fraction: 0.05,
             fraction_min_deletes: 5,
+            max_emptied: 2,
         }
     }
 }
@@ -60,7 +64,7 @@ pub fn check(
     if over_count || over_fraction {
         return Some(Trip::MassDelete { deletes, total });
     }
-    if !truncated.is_empty() {
+    if truncated.len() > cfg.max_emptied {
         return Some(Trip::Truncation { paths: truncated });
     }
     None
@@ -85,7 +89,9 @@ mod tests {
         // 5% rule from 5 deletes up
         assert!(check(&c, 60, 5, vec![]).is_some());
         assert_eq!(check(&c, 200, 5, vec![]), None);
-        assert!(check(&c, 10, 0, vec!["a.md".into()]).is_some());
+        let notes = |n: usize| vec!["a.md".to_string(); n];
+        assert_eq!(check(&c, 10, 0, notes(2)), None);
+        assert!(check(&c, 10, 0, notes(3)).is_some());
     }
 
     #[test]

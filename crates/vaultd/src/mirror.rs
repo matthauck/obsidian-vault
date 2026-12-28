@@ -48,6 +48,33 @@ fn run(vault: &Vault, cfg: &MirrorConfig, args: &[&str]) -> Result<String> {
     Ok(text)
 }
 
+/// A message for the owner when the mirror is failing and hasn't worked for
+/// a day (or ever).
+pub fn overdue(vault: &Vault) -> Result<Option<String>> {
+    let st: MirrorState = store::read_json(&vault.layout.mirror_state())?.unwrap_or_default();
+    let Some(err) = st.last_error else {
+        return Ok(None);
+    };
+    let recent = st
+        .last_ok
+        .as_deref()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| chrono::Local::now().signed_duration_since(t).num_hours() < 24);
+    Ok((!recent).then(|| {
+        format!(
+            "the server's backup mirror is failing (last worked: {}): {err}",
+            st.last_ok.as_deref().unwrap_or("never")
+        )
+    }))
+}
+
+/// True if main has commits the mirror doesn't (also ones made by vaultctl,
+/// which can't signal the server).
+pub fn behind(vault: &Vault) -> Result<bool> {
+    let st: MirrorState = store::read_json(&vault.layout.mirror_state())?.unwrap_or_default();
+    Ok(vault.head()? != st.last_ok_head)
+}
+
 /// One mirror push. Records the outcome in state/mirror.json.
 pub fn push(vault: &Vault, cfg: &MirrorConfig) -> Result<()> {
     let path = vault.layout.mirror_state();

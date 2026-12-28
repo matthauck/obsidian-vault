@@ -1,5 +1,6 @@
 //! The HTTP API. See docs/PROTOCOL.md.
 
+use crate::mirror;
 use crate::store::{self, Registry};
 use crate::vault::{Vault, VaultError};
 use axum::body::Body;
@@ -44,6 +45,10 @@ pub struct AppState {
     pub vault: Arc<Vault>,
     /// Signalled after every commit so the mirror task can push.
     pub committed: Arc<Notify>,
+    /// Largest file accepted, in bytes (from [`ServerConfig`]).
+    max_upload: u64,
+    /// Whether a mirror is configured, so its failures are worth reporting.
+    pub mirrored: bool,
     registry: Arc<Mutex<(Option<SystemTime>, Registry)>>,
 }
 
@@ -52,6 +57,8 @@ impl AppState {
         Self {
             vault: Arc::new(vault),
             committed: Arc::new(Notify::new()),
+            max_upload: ServerConfig::default().max_upload_bytes as u64,
+            mirrored: false,
             registry: Default::default(),
         }
     }
@@ -123,7 +130,8 @@ async fn blocking<T: Send + 'static>(
         .map_err(ApiError::from)
 }
 
-pub fn router(state: AppState, cfg: &ServerConfig) -> Router {
+pub fn router(mut state: AppState, cfg: &ServerConfig) -> Router {
+    state.max_upload = cfg.max_upload_bytes as u64;
     let origins: Vec<HeaderValue> = cfg
         .cors_origins
         .iter()
@@ -143,6 +151,7 @@ pub fn router(state: AppState, cfg: &ServerConfig) -> Router {
         .route("/upload/{sha256}", put(upload))
         .route("/missing", post(missing))
         .route("/push", post(push))
+        .route("/push/{id}", get(push_result))
         .layer(DefaultBodyLimit::max(cfg.max_upload_bytes))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
 
@@ -190,6 +199,11 @@ async fn hello(
     let v = st.vault.clone();
     blocking(move || {
         v.touch_device(&device, false)?;
+        let warning = if st.mirrored {
+            mirror::overdue(&v)?
+        } else {
+            None
+        };
         Ok(Json(Hello {
             protocol: PROTOCOL_VERSION,
             server_version: env!("CARGO_PKG_VERSION").into(),
@@ -197,6 +211,8 @@ async fn hello(
             head: v.head()?,
             stopped: v.stopped_reason(&device),
             reset: v.needs_reset(&device),
+            max_upload_bytes: Some(st.max_upload),
+            warning,
             device,
         }))
     })
@@ -288,6 +304,7 @@ async fn upload(
         .await
         .map_err(anyhow::Error::from)?;
     let mut hasher = Sha256::new();
+    let mut size = 0u64;
     let mut stream = body.into_data_stream();
     let result: ApiResult<()> = async {
         while let Some(chunk) = stream.next().await {
@@ -298,6 +315,15 @@ async fn upload(
                     format!("upload interrupted: {e}"),
                 )
             })?;
+            size += chunk.len() as u64;
+            // (DefaultBodyLimit doesn't cover a body read as a stream.)
+            if size > st.max_upload {
+                return Err(ApiError(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too_large",
+                    format!("larger than the server's limit of {} bytes", st.max_upload),
+                ));
+            }
             hasher.update(&chunk);
             file.write_all(&chunk).await.map_err(anyhow::Error::from)?;
         }
@@ -345,4 +371,21 @@ async fn push(
         st.committed.notify_one();
     }
     Ok(Json(resp))
+}
+
+/// The outcome of a push whose response the device never got.
+async fn push_result(
+    State(st): State<AppState>,
+    Extension(Device(device)): Extension<Device>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<PushResponse>> {
+    let v = st.vault.clone();
+    match blocking(move || Ok(v.push_result(&device, &id)?)).await? {
+        Some(r) => Ok(Json(r)),
+        None => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such push".into(),
+        )),
+    }
 }

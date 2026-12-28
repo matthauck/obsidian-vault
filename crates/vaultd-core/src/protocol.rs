@@ -1,7 +1,7 @@
 //! JSON types exchanged between the plugin and vaultd. See docs/PROTOCOL.md.
 //!
-//! The TypeScript mirror of these types lives in plugin/src/core/protocol.ts.
-//! The JSON fixtures in tests/fixtures are checked by both sides.
+//! The TypeScript mirror of these types lives in plugin/src/core/protocol.ts;
+//! the plugin's end-to-end tests run it against a real vaultd.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,13 @@ pub struct Hello {
     /// back what it deleted).
     #[serde(default)]
     pub reset: bool,
+    /// Largest file the server accepts, so a device can leave out a bigger
+    /// one instead of failing the whole sync on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_bytes: Option<u64>,
+    /// Something the owner should look at (the mirror keeps failing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// A git-lfs object: sha256 of the content and its size.
@@ -99,6 +106,10 @@ pub enum PushChange {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PushRequest {
     pub protocol: u32,
+    /// Random id chosen by the device. If the response gets lost, the device
+    /// asks for it again with `GET /api/v1/push/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub changes: Vec<PushChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -141,6 +152,11 @@ pub struct PushResult {
     /// True when the server's content at this path is exactly what the
     /// device sent (or, for a delete, the path is gone as asked).
     pub accepted: bool,
+    /// Blob id of what the device sent for this path. If the device's file
+    /// moved on before it could take the server's version, this is the right
+    /// merge base for its next push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,7 +179,7 @@ pub struct MissingResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorBody {
     /// Machine-readable: bad_request, unauthorized, stopped, quarantined,
-    /// missing_upload, protocol_mismatch, internal.
+    /// missing_upload, not_found, too_large, internal.
     pub error: String,
     pub message: String,
 }

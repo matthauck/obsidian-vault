@@ -6,9 +6,13 @@
 //    note, a conflict-marked note, or a conflict copy).
 // 2. Convergence: after everyone syncs twice more, every device holds
 //    exactly the server's files.
-// Set FUZZ_SEEDS / FUZZ_STEPS to run longer.
+// In the "faults" runs, connections drop at random points (also after the
+// server has acted) and apps restart, on top of all that.
+// Set FUZZ_SEEDS / FUZZ_STEPS to run longer. fuzz-*.test.ts each run a share
+// of the seeds, because vitest runs files side by side.
 
 import { afterEach, describe, expect, it } from "vitest";
+import { OfflineError } from "../src/core/http";
 import { Device, Server } from "./helpers";
 
 const SEEDS = Number(process.env.FUZZ_SEEDS ?? 6);
@@ -27,8 +31,28 @@ function rng(seed: number) {
 let server: Server | null = null;
 afterEach(() => server?.stop());
 
-describe("fuzz", () => {
+/** Makes a device lose about `p` of its requests or responses. */
+function flaky(d: Device, rand: () => number, p: number) {
+  d.net.fault = () => {
+    if (rand() < p) throw new OfflineError("connection lost");
+  };
+}
+
+/** Syncs; false if a simulated fault cut it short. */
+async function trySync(d: Device): Promise<boolean> {
+  try {
+    await d.sync();
+    return true;
+  } catch (e) {
+    if (e instanceof OfflineError && e.message === "connection lost") return false;
+    throw e;
+  }
+}
+
+export function fuzz(share: number, shares: number, faults: boolean) {
+  describe(faults ? "fuzz with faults" : "fuzz", () => {
   for (let seed = 1; seed <= SEEDS; seed++) {
+    if (seed % shares !== share) continue;
     it(`seed ${seed}`, async () => {
       server = new Server();
       await server.start(["--max-deletes", "100000", "--max-delete-fraction", "1"]);
@@ -73,14 +97,18 @@ describe("fuzz", () => {
             ops.push(`${d.name} rename ${from} -> ${to}`);
           }
         } else {
-          for (const f of d.fs.files.keys()) {
-            for (const m of d.fs.get(f)!.matchAll(/T\d+/g)) seen.add(m[0]);
+          if (faults) {
+            if (rand() < 0.2) d.connect(server);
+            flaky(d, rand, 0.06);
           }
-          ops.push(`${d.name} sync`);
-          await d.sync();
+          const now = [...d.fs.files.keys()].flatMap((f) => [...d.fs.get(f)!.matchAll(/T\d+/g)].map((m) => m[0]));
+          const ok = await trySync(d);
+          if (ok) for (const t of now) seen.add(t);
+          ops.push(`${d.name} sync${ok ? "" : " (cut off)"}`);
         }
       }
 
+      for (const d of devices) d.net.fault = null;
       for (let round = 0; round < 3; round++) {
         for (const d of devices) {
           for (const f of d.fs.files.keys()) {
@@ -116,4 +144,54 @@ describe("fuzz", () => {
       }
     });
   }
-});
+  });
+}
+
+/** One device alone, with faults: nobody to conflict with, so the server
+ *  must end up with exactly its files and never a marker or a copy. */
+export function fuzzAlone() {
+  describe("fuzz alone with faults", () => {
+    for (let seed = 1; seed <= SEEDS; seed++) {
+      it(`seed ${seed}`, async () => {
+        server = new Server();
+        await server.start(["--max-deletes", "100000", "--max-delete-fraction", "1"]);
+        const d = new Device("iPhone", server);
+        const rand = rng(seed + 1000);
+        const pick = <T>(xs: T[]): T => xs[Math.floor(rand() * xs.length)];
+        let token = 0;
+        for (let step = 0; step < STEPS; step++) {
+          const files = [...d.fs.files.keys()];
+          const r = rand();
+          if (r < 0.15 || !files.length) d.fs.set(`${pick([..."abcdefgh"])}${token}.md`, `T${++token}\n`);
+          else if (r < 0.4) {
+            const p = pick(files);
+            d.fs.set(p, d.fs.get(p)! + `T${++token}\n`);
+          } else if (r < 0.55) {
+            const p = pick(files);
+            const lines = d.fs.get(p)!.split("\n");
+            lines[Math.floor(rand() * lines.length)] += `T${++token}`;
+            d.fs.set(p, lines.join("\n"));
+          } else if (r < 0.6) d.fs.del(pick(files));
+          else if (r < 0.67) {
+            const from = pick(files);
+            const to = `r${++token}.md`;
+            d.fs.move(from, to);
+            if (rand() < 0.5) d.engine.noteRename(from, to);
+          } else {
+            if (rand() < 0.2) d.connect(server);
+            flaky(d, rand, 0.12);
+            await trySync(d);
+          }
+        }
+        d.net.fault = null;
+        const want = d.fs.snapshot();
+        for (let i = 0; i < 2; i++) await d.sync();
+        expect(d.fs.snapshot()).toEqual(want);
+        const other = new Device("laptop", server);
+        await other.sync();
+        expect(other.fs.snapshot()).toEqual(want);
+        expect(server.git("log", "--format=%b", "main")).not.toMatch(/^(C|X|K) |\(merged\)$/m);
+      });
+    }
+  });
+}

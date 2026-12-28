@@ -12,6 +12,7 @@
 // - Merging and conflict handling happen on the server, where git runs.
 
 import { gitBlobSha1, sha256Hex } from "./hash";
+import { invalidPath } from "./ignore";
 import { OfflineError, ServerError } from "./http";
 import { PROTOCOL_VERSION, type LfsRef, type PushChange, type PushResponse, type RemoteChange } from "./protocol";
 import { emptyState, type FileRecord, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
@@ -41,6 +42,9 @@ export interface EngineOptions {
   log?: (msg: string) => void;
   /** Called before the engine writes or removes a file (to ignore our own events). */
   onLocalWrite?: (path: string) => void;
+  /** Identifies the ignore rules; a change makes the engine look again at
+   *  files it left out before. */
+  scope?: string;
 }
 
 export interface SyncReport {
@@ -51,6 +55,10 @@ export interface SyncReport {
   marked: string[];
   /** Conflict copies (settings, attachments) created for this push. */
   conflicts: string[];
+  /** Files that can't be synced, each with the reason. */
+  problems: string[];
+  /** A message from the server for the owner. */
+  warning?: string;
   head: string | null;
 }
 
@@ -62,11 +70,21 @@ interface Local {
 
 type Scan = Map<string, Local>;
 
+/** Paths that a case-insensitive disk treats as the same file. */
+const fold = (path: string) => path.normalize("NFC").toLowerCase();
+
+const randomId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/** Save progress this often while downloading, so a killed first sync
+ *  doesn't start from nothing. */
+const SAVE_EVERY = 100;
+
 export class SyncEngine {
   private state: SyncState | null = null;
   private pendingRenames: { from: string; to: string }[] = [];
   /** path -> hash of untracked files, so they aren't re-read every sync. */
   private hashCache = new Map<string, Local>();
+  private maxUpload = Infinity;
 
   constructor(
     private fs: VaultFs,
@@ -101,7 +119,7 @@ export class SyncEngine {
 
   async sync(): Promise<SyncReport> {
     const st = await this.loadState();
-    const report: SyncReport = { downloaded: [], removed: [], pushed: [], marked: [], conflicts: [], head: st.head };
+    const report: SyncReport = { downloaded: [], removed: [], pushed: [], marked: [], conflicts: [], problems: [], head: st.head };
 
     const hello = await this.t.hello();
     if (hello.protocol !== PROTOCOL_VERSION) {
@@ -110,30 +128,37 @@ export class SyncEngine {
       );
     }
     if (hello.stopped) throw new StoppedError(hello.stopped);
+    this.maxUpload = hello.max_upload_bytes ?? Infinity;
+    if (hello.warning) report.warning = hello.warning;
     if (st.serverId && st.serverId !== hello.server_id) {
       this.log("server repo changed; starting over (nothing is deleted)");
       this.forget(st);
     } else if (hello.reset) {
       this.log("server asked this device to start over");
       this.forget(st);
+      // Saved before the full listing ends the reset on the server: if we
+      // are killed halfway, the old state must not send the deletes again.
+      await this.store.save(st);
     }
     st.serverId = hello.server_id;
     for (const r of this.pendingRenames.splice(0)) addRename(st, r.from, r.to);
 
-    let scan = await this.scan(st);
+    let scan = await this.scan(st, report);
+    await this.settleInflight(st, scan, report);
     await this.pull(st, scan, st.head, report);
+    if (st.scope !== this.opts.scope && (await this.pull(st, scan, null, report))) st.scope = this.opts.scope;
 
-    const changes = await this.localChanges(st, scan);
+    const changes = this.localChanges(st, scan, report);
     if (changes.length > 0) {
       // (A vault that suddenly looks empty sends a mass delete, which the
       // server quarantines and stops this device for review.)
       const preHead = st.head;
-      const resp = await this.pushChanges(changes);
+      const resp = await this.pushChanges(st, changes);
       await this.applyResults(st, scan, changes, resp, report);
-      st.renames = [];
+      delete st.inflight;
       await this.store.save(st);
       // Pick up anything another device committed between our pull and push.
-      scan = await this.scan(st);
+      scan = await this.scan(st, report);
       await this.pull(st, scan, preHead, report);
     } else {
       st.renames = [];
@@ -147,14 +172,43 @@ export class SyncEngine {
     st.head = null;
     st.files = {};
     st.renames = [];
+    delete st.inflight;
+  }
+
+  /**
+   * If the last push's response never arrived (or we were killed before
+   * recording it), find out what the server did with it. Without this, text
+   * that already reached the server would look like a second edit, and be
+   * added twice or conflict with itself.
+   */
+  private async settleInflight(st: SyncState, scan: Scan, report: SyncReport) {
+    const sent = st.inflight;
+    if (!sent) return;
+    const resp = await this.t.pushResult(sent.id);
+    if (resp) {
+      this.log("recovered the outcome of an interrupted push");
+      await this.applyResults(st, scan, sent.changes, resp, report);
+    } else {
+      // It never got there: its renames are still to be sent.
+      const later = st.renames;
+      st.renames = [];
+      for (const r of [...sent.renames, ...later]) addRename(st, r.from, r.to);
+    }
+    delete st.inflight;
+    await this.store.save(st);
   }
 
   // ---- scanning -------------------------------------------------------------
 
-  private async scan(st: SyncState): Promise<Scan> {
+  private async scan(st: SyncState, report: SyncReport): Promise<Scan> {
     const scan: Scan = new Map();
     for (const f of await this.fs.list()) {
       if (this.opts.isIgnored(f.path)) continue;
+      const invalid = invalidPath(f.path);
+      if (invalid) {
+        addProblem(report, f.path, invalid);
+        continue;
+      }
       const rec = st.files[f.path];
       const cached = this.hashCache.get(f.path);
       let sha: string;
@@ -163,6 +217,10 @@ export class SyncEngine {
       else {
         sha = await sha256Hex(await this.fs.read(f.path));
         this.hashCache.set(f.path, { size: f.size, mtime: f.mtime, sha256: sha });
+      }
+      if (rec && rec.sha256 === sha) {
+        rec.size = f.size;
+        rec.mtime = f.mtime;
       }
       scan.set(f.path, { size: f.size, mtime: f.mtime, sha256: sha });
     }
@@ -175,18 +233,39 @@ export class SyncEngine {
     const then = scan.get(path);
     if (!now && !then) return true;
     if (!now || !then) return false;
-    return now.size === then.size && now.mtime === then.mtime;
+    if (now.size !== then.size) return false;
+    // Touched but maybe not changed: only the content counts.
+    return now.mtime === then.mtime || (await sha256Hex(await this.fs.read(path))) === then.sha256;
   }
 
   // ---- pulling --------------------------------------------------------------
 
-  private async pull(st: SyncState, scan: Scan, since: string | null, report: SyncReport) {
+  /** False if some file had to be skipped. Then `head` stays where it was, so
+   *  the next sync is told about that file again. */
+  private async pull(st: SyncState, scan: Scan, since: string | null, report: SyncReport): Promise<boolean> {
     const resp = await this.t.changes(since);
+    if (since !== null && resp.full) {
+      // The server doesn't know the commit we synced to: it was restored
+      // from an older backup. What we have may be newer, so nothing here may
+      // be overwritten or removed; compare everything instead.
+      this.log("the server went back in time; starting over (nothing is deleted)");
+      this.forget(st);
+      await this.store.save(st);
+    }
+    let complete = true;
+    let applied = 0;
+    const apply = async (ch: RemoteChange) => {
+      if (!(await this.applyRemote(st, scan, ch, report))) complete = false;
+      else if (++applied % SAVE_EVERY === 0) await this.store.save(st);
+    };
     const listed = new Set<string>();
-    for (const ch of resp.changes) {
+    // Deletes first: a rename that only changes case is a delete and a new
+    // file that are the same file on a case-insensitive disk.
+    const ordered = [...resp.changes.filter((c) => c.op === "delete"), ...resp.changes.filter((c) => c.op !== "delete")];
+    for (const ch of ordered) {
       if (this.opts.isIgnored(ch.path)) continue;
       listed.add(ch.path);
-      await this.applyRemote(st, scan, ch, report);
+      await apply(ch);
     }
     if (resp.full) {
       const gone = Object.keys(st.files).filter((p) => !listed.has(p) && !this.opts.isIgnored(p));
@@ -194,34 +273,42 @@ export class SyncEngine {
       if (gone.length > max) {
         throw new StoppedError(`the server's file list would remove ${gone.length} files here; stopping to be safe`);
       }
-      for (const path of gone) await this.applyRemote(st, scan, { op: "delete", path }, report);
+      for (const path of gone) await apply({ op: "delete", path });
     }
-    st.head = resp.head;
+    if (complete) st.head = resp.head;
     await this.store.save(st);
+    return complete;
   }
 
-  private async applyRemote(st: SyncState, scan: Scan, ch: RemoteChange, report: SyncReport) {
+  /** False if the file couldn't be brought up to date now. */
+  private async applyRemote(st: SyncState, scan: Scan, ch: RemoteChange, report: SyncReport): Promise<boolean> {
     const path = ch.path;
     const rec = st.files[path];
     const loc = scan.get(path);
     if (ch.op === "upsert") {
-      if (rec && rec.blob === ch.blob) return; // already have it (local edits go out in the push)
+      if (rec && rec.blob === ch.blob) return true; // already have it (local edits go out in the push)
       if (loc && !rec) {
         // A file we never synced is already here: adopt it if identical,
         // otherwise the push lets the server merge or keep both.
         if (await this.localMatches(path, loc, ch.blob, ch.lfs)) {
           st.files[path] = { blob: ch.blob, sha256: loc.sha256, size: loc.size, mtime: loc.mtime };
         }
-        return;
+        return true;
       }
       const dirty = loc ? loc.sha256 !== rec?.sha256 : !!rec;
-      if (dirty) return; // local edit or local delete wins here; the push sorts it out
-      if (await this.download(st, scan, path, ch.blob, ch.lfs)) report.downloaded.push(path);
+      if (dirty) return true; // local edit or local delete wins here; the push sorts it out
+      if (!loc && (await this.fs.stat(path))) {
+        const twin = [...scan.keys()].find((p) => fold(p) === fold(path));
+        if (twin) addProblem(report, path, `this device can't tell it apart from ${twin}; rename one of them`);
+        return false;
+      }
+      if (!(await this.download(st, scan, path, ch.blob, ch.lfs, ch.size))) return false;
+      report.downloaded.push(path);
     } else {
-      if (!rec) return; // never synced here: keep it (a local new file gets pushed)
-      if (loc && loc.sha256 !== rec.sha256) return; // edited here: the edit wins
+      if (!rec) return true; // never synced here: keep it (a local new file gets pushed)
+      if (loc && loc.sha256 !== rec.sha256) return true; // edited here: the edit wins
       if (loc) {
-        if (!(await this.unchangedSinceScan(path, scan))) return;
+        if (!(await this.unchangedSinceScan(path, scan))) return false;
         this.opts.onLocalWrite?.(path);
         await this.fs.remove(path);
         scan.delete(path);
@@ -229,6 +316,7 @@ export class SyncEngine {
       }
       delete st.files[path];
     }
+    return true;
   }
 
   private async localMatches(path: string, loc: Local, blob: string, lfs?: LfsRef): Promise<boolean> {
@@ -238,8 +326,8 @@ export class SyncEngine {
 
   /** Downloads, verifies and writes one file. False if skipped because the
    *  local file changed since the scan. */
-  private async download(st: SyncState, scan: Scan, path: string, blob: string, lfs?: LfsRef): Promise<boolean> {
-    const data = lfs ? await this.t.downloadLfs(lfs.oid) : await this.t.downloadBlob(blob);
+  private async download(st: SyncState, scan: Scan, path: string, blob: string, lfs?: LfsRef, size?: number): Promise<boolean> {
+    const data = lfs ? await this.t.downloadLfs(lfs.oid, lfs.size) : await this.t.downloadBlob(blob, size);
     const sha = await sha256Hex(data);
     if (lfs ? sha !== lfs.oid : (await gitBlobSha1(data)) !== blob) {
       throw new Error(`download of ${path} failed its hash check; nothing was written`);
@@ -255,7 +343,7 @@ export class SyncEngine {
 
   // ---- pushing --------------------------------------------------------------
 
-  private async localChanges(st: SyncState, scan: Scan): Promise<PushChange[]> {
+  private localChanges(st: SyncState, scan: Scan, report: SyncReport): PushChange[] {
     const untracked = new Set([...scan.keys()].filter((p) => !st.files[p]));
     const missing = new Set(Object.keys(st.files).filter((p) => !scan.has(p) && !this.opts.isIgnored(p)));
     const changes: PushChange[] = [];
@@ -292,10 +380,15 @@ export class SyncEngine {
     for (const path of missing) {
       changes.push({ op: "delete", path, base: st.files[path].blob });
     }
-    return changes;
+    // A file over the server's limit must not hold up all the others.
+    return changes.filter((c) => {
+      if (c.op === "delete" || c.size <= this.maxUpload) return true;
+      addProblem(report, c.path, `it is larger than the server's limit of ${Math.floor(this.maxUpload / 1048576)} MB`);
+      return false;
+    });
   }
 
-  private async pushChanges(changes: PushChange[]): Promise<PushResponse> {
+  private async pushChanges(st: SyncState, changes: PushChange[]): Promise<PushResponse> {
     const bodies = new Map<string, string>(); // sha256 -> a path holding it
     for (const c of changes) {
       if (c.op !== "delete") bodies.set(c.sha256, c.path);
@@ -311,7 +404,12 @@ export class SyncEngine {
       }
     };
     await upload(await this.t.missing([...bodies.keys()]));
-    const req = { protocol: PROTOCOL_VERSION, changes };
+    // Remember what is being sent, in case the response gets lost.
+    const id = randomId();
+    st.inflight = { id, changes, renames: st.renames };
+    st.renames = [];
+    await this.store.save(st);
+    const req = { protocol: PROTOCOL_VERSION, id, changes };
     try {
       return await this.t.push(req);
     } catch (e) {
@@ -337,41 +435,53 @@ export class SyncEngine {
       }
       report.pushed.push(c.path);
     }
-    for (const r of resp.results) {
+    // Removals first, for renames that only change case (see pull).
+    const results = [...resp.results.filter((r) => r.blob === null), ...resp.results.filter((r) => r.blob !== null)];
+    for (const r of results) {
       if (r.status === "conflict_copy") report.conflicts.push(r.path);
       if (r.status === "marked") report.marked.push(r.path);
       const mine = pushed.get(r.path);
+      const loc = scan.get(r.path);
+      const rec = st.files[r.path];
       if (r.accepted && mine !== undefined) {
-        if (r.blob === null) delete st.files[r.path];
-        else {
-          // size/mtime of -1 make the next scan re-hash if the file is gone.
-          const loc = scan.get(r.path);
-          st.files[r.path] = {
-            blob: r.blob,
-            sha256: (mine as { sha256: string }).sha256,
-            size: loc?.size ?? -1,
-            mtime: loc?.mtime ?? -1,
-          };
-        }
+        if (r.blob === null || mine === null) delete st.files[r.path];
+        else st.files[r.path] = record(r.blob, mine.sha256, loc);
         continue;
       }
       // The server ended up with something else (merged, kept, conflict,
-      // conflict copy): make this device match, unless the file was edited
-      // since the scan (then the next sync pushes that edit on top).
-      if (!(await this.unchangedSinceScan(r.path, scan))) continue;
+      // conflict copy): make this device match, but only if the file here is
+      // still what we sent (or, for a path we didn't send, last synced).
+      const expected = mine === undefined ? rec?.sha256 : mine?.sha256;
+      if (loc?.sha256 !== expected || !(await this.unchangedSinceScan(r.path, scan))) {
+        // Edited since. The server has merged what we sent, so that is what
+        // the next edit must be compared against, not the older base.
+        if (mine && r.blob !== null && r.sent) st.files[r.path] = record(r.sent, mine.sha256, loc);
+        continue;
+      }
       if (r.blob === null) {
-        if (scan.has(r.path)) {
+        if (loc) {
           this.opts.onLocalWrite?.(r.path);
           await this.fs.remove(r.path);
           scan.delete(r.path);
         }
         delete st.files[r.path];
-      } else {
-        await this.download(st, scan, r.path, r.blob, r.lfs);
+      } else if (await this.download(st, scan, r.path, r.blob, r.lfs)) {
         report.downloaded.push(r.path);
       }
     }
   }
+}
+
+/** A file record. The local size and time are only kept if the scan saw this
+ *  very content; otherwise the next scan has to hash the file. */
+function record(blob: string, sha256: string, loc: Local | undefined): FileRecord {
+  const same = loc?.sha256 === sha256;
+  return { blob, sha256, size: same ? loc.size : -1, mtime: same ? loc.mtime : -1 };
+}
+
+function addProblem(report: SyncReport, path: string, why: string) {
+  const line = `${path}: ${why}`;
+  if (!report.problems.includes(line)) report.problems.push(line);
 }
 
 /** Adds a rename to the journal, collapsing chains (a->b, b->c = a->c). */

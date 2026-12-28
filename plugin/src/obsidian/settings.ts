@@ -10,6 +10,8 @@ export interface Settings {
   debounceSec: number;
   /** Sync the settings folder (themes, plugins, hotkeys). */
   syncConfigDir: boolean;
+  /** Also sync other plugins' data.json, which may hold their tokens. */
+  syncPluginSettings: boolean;
   /** Extra paths to leave out, one glob per line. */
   extraIgnore: string;
 }
@@ -20,6 +22,7 @@ export const DEFAULT_SETTINGS: Settings = {
   intervalSec: 60,
   debounceSec: 5,
   syncConfigDir: true,
+  syncPluginSettings: false,
   extraIgnore: "",
 };
 
@@ -90,6 +93,19 @@ export class SettingsTab extends PluginSettingTab {
       .addToggle((t) =>
         t.setValue(s.syncConfigDir).onChange(async (v) => {
           s.syncConfigDir = v;
+          await this.plugin.saveSettings();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Sync other plugins' settings")
+      .setDesc(
+        "Each plugin's data.json. Off by default because plugins keep tokens and passwords there, and everything synced " +
+          "stays in the server's history and its GitHub mirror. BRAT's settings are never synced.",
+      )
+      .addToggle((t) =>
+        t.setValue(s.syncPluginSettings).onChange(async (v) => {
+          s.syncPluginSettings = v;
           await this.plugin.saveSettings();
         }),
       );

@@ -6,7 +6,7 @@ touches the iCloud vault until step 9, and even then its files stay.
 
 ## 1. The image and the plugin release
 
-Both publish themselves from `main`. Every push that changes the plugin
+Both publish themselves from `main`, once the tests pass. Every push that changes the plugin
 publishes a GitHub release with `main.js` and `manifest.json`
 (`.github/workflows/plugin-release.yml`), bumping the patch version and
 committing that bump back to `main`, so BRAT sees an update. Pull before
@@ -109,7 +109,9 @@ remove <name>` revokes one.
    docker exec vaultd-test vaultctl verify /import/Notes
    ```
    `verify` must say every file matches (workspace files, `.trash` and
-   the like are skipped on purpose).
+   the like are skipped on purpose, and so are other plugins' settings,
+   which often hold tokens; add `--plugin-settings` to both commands to
+   include them).
 2. In Obsidian on the Mac, create a new empty vault outside iCloud, e.g.
    `~/Notes-test`.
 3. Install the plugin into it, either way:
@@ -205,6 +207,9 @@ remove <name>` revokes one.
   plus a hash check of every attachment). It exits non-zero on a problem.
 - Periodic ZFS snapshots of the `vaultd` dataset give you a second copy
   beside GitHub.
+- If the mirror has failed for a day, devices show "⚠ Synced, see details"
+  with the error.
+- vaultd packs the repo itself (daily, when needed) and never drops history.
 - A device shows "⛔ Sync stopped": run `vaultctl quarantine show <id>`,
   then `accept` or `reject`. `vaultctl resume <device>` only unlocks it.
 - Updating the server: pull the new image and restart. Updating the

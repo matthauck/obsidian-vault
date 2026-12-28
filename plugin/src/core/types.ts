@@ -1,7 +1,7 @@
 // Interfaces the sync engine needs from its surroundings. The Obsidian
 // plugin implements them with the vault API; tests implement them in memory.
 
-import type { ChangesResponse, Hello, PushRequest, PushResponse } from "./protocol";
+import type { ChangesResponse, Hello, PushChange, PushRequest, PushResponse } from "./protocol";
 
 export interface FileStat {
   path: string;
@@ -24,11 +24,14 @@ export interface VaultFs {
 export interface Transport {
   hello(): Promise<Hello>;
   changes(since: string | null): Promise<ChangesResponse>;
-  downloadBlob(oid: string): Promise<ArrayBuffer>;
-  downloadLfs(oid: string): Promise<ArrayBuffer>;
+  /** `size`, when known, sets how long the download may take. */
+  downloadBlob(oid: string, size?: number): Promise<ArrayBuffer>;
+  downloadLfs(oid: string, size?: number): Promise<ArrayBuffer>;
   missing(sha256: string[]): Promise<string[]>;
   upload(sha256: string, data: ArrayBuffer): Promise<void>;
   push(req: PushRequest): Promise<PushResponse>;
+  /** What an earlier push did; null if the server never applied it. */
+  pushResult(id: string): Promise<PushResponse | null>;
 }
 
 /** What the device knows about one file. */
@@ -50,6 +53,11 @@ export interface SyncState {
   files: Record<string, FileRecord>;
   /** Renames seen in Obsidian since the last push (from -> to). */
   renames: { from: string; to: string }[];
+  /** A push that was sent but whose outcome isn't recorded here yet. */
+  inflight?: { id: string; changes: PushChange[]; renames: { from: string; to: string }[] };
+  /** The ignore rules `head` was reached with. When they change, files that
+   *  were left out before have to be looked at again. */
+  scope?: string;
 }
 
 export interface StateStore {

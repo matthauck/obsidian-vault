@@ -55,3 +55,18 @@ Nothing is deleted from a device.
 
 If the mirror is gone too, restore the `vaultd` dataset from a ZFS snapshot,
 or import a device's vault folder with `vaultctl import`.
+
+After going back to a snapshot, devices notice that the server is older than
+they are and start over: notes written since the snapshot are sent up again,
+not undone. This also means a snapshot is no way to undo changes on the
+devices; use history for that. Notes deleted since the snapshot come back.
+
+The GitHub mirror is then ahead of the server, so its pushes fail. Prefer
+restoring from the mirror while it is good. Otherwise keep its newer history
+under another name, then let the server take over `main`:
+
+```bash
+git clone --bare git@github.com:you/notes.git old && cd old
+git push origin main:refs/heads/before-restore
+git push origin --delete main   # make before-restore the default branch first
+```

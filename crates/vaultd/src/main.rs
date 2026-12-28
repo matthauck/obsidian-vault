@@ -40,6 +40,9 @@ struct Args {
     /// ...as is one deleting more than this fraction of the vault.
     #[arg(long, env = "VAULTD_MAX_DELETE_FRACTION", default_value_t = 0.05)]
     max_delete_fraction: f64,
+    /// A push emptying more notes than this is quarantined.
+    #[arg(long, env = "VAULTD_MAX_EMPTIED", default_value_t = 2)]
+    max_emptied: usize,
 }
 
 #[tokio::main]
@@ -60,12 +63,7 @@ async fn main() -> Result<()> {
     };
     vault.guard.max_deletes = args.max_deletes;
     vault.guard.max_delete_fraction = args.max_delete_fraction;
-
-    match vault.prune_uploads(Duration::from_secs(7 * 24 * 3600)) {
-        Ok(n) if n > 0 => tracing::info!(n, "removed stale uploads"),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(error = %e, "could not prune uploads"),
-    }
+    vault.guard.max_emptied = args.max_emptied;
 
     let mut cfg = ServerConfig {
         max_upload_bytes: args.max_upload_mb * 1024 * 1024,
@@ -74,7 +72,9 @@ async fn main() -> Result<()> {
     if !args.cors_origins.is_empty() {
         cfg.cors_origins = args.cors_origins.clone();
     }
-    let state = AppState::new(vault);
+    let mut state = AppState::new(vault);
+    state.mirrored = args.mirror_remote.is_some();
+    tokio::spawn(housekeeping(state.clone()));
 
     if let Some(remote) = args.mirror_remote.clone() {
         let mcfg = MirrorConfig {
@@ -94,19 +94,54 @@ async fn main() -> Result<()> {
     println!("vaultd listening on {addr}");
     tracing::info!(%addr, data = %args.data.display(), "vaultd started");
     axum::serve(listener, server::router(state, &cfg))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(stop_signal())
         .await?;
     Ok(())
+}
+
+/// Ctrl-C, or the SIGTERM that `docker stop` sends. As a container's first
+/// process, vaultd would otherwise ignore SIGTERM and be killed mid-request.
+async fn stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    tracing::info!("stopping");
+}
+
+/// At startup and daily: drop stale uploads and pack the repo.
+async fn housekeeping(state: AppState) {
+    loop {
+        let v = state.vault.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            match v.prune_uploads(Duration::from_secs(7 * 24 * 3600)) {
+                Ok(n) if n > 0 => tracing::info!(n, "removed stale uploads"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "could not prune uploads"),
+            }
+            if let Err(e) = v.git.maintain() {
+                tracing::warn!(error = %e, "could not pack the repo");
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+    }
 }
 
 /// Mirrors after commits settle, and retries every 10 minutes after a failure.
 async fn mirror_loop(state: AppState, cfg: MirrorConfig, delay: Duration) {
     let mut pending = true; // mirror once at startup
     loop {
-        if !pending {
-            state.committed.notified().await;
+        while !pending {
+            // Look now and then too: vaultctl's commits don't signal us.
+            tokio::select! {
+                _ = state.committed.notified() => pending = true,
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                    pending = mirror::behind(&state.vault).unwrap_or(true);
+                }
+            }
         }
         tokio::time::sleep(delay).await;
         let (v, c) = (state.vault.clone(), cfg.clone());

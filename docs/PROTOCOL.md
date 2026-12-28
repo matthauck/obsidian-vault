@@ -19,10 +19,15 @@ token>`. Types are in `crates/vaultd-core/src/protocol.rs` (Rust) and
 | `POST /missing` | Which of these sha256s the server still needs uploaded |
 | `PUT /upload/<sha256>` | Upload a file body; rejected unless it hashes to the name |
 | `POST /push` | Apply a list of upserts, deletes and renames, each with its base |
+| `GET /push/<id>` | What the device's last push did, if its response got lost; 404 if it was never applied |
 | `GET /healthz` | No auth; `ok` |
 
 ## One sync
 
+0. **Settle.** If the last push's outcome was never recorded (the connection
+   dropped, the app was closed), ask for it by the push's id and record it
+   as in step 4. Otherwise text that already arrived would look like a
+   second edit. This happens after the scan, before the pull.
 1. **Hello.** Stop if the protocol differs or the device is stopped. If the
    server id changed or the server asks for a reset, forget local state
    (nothing is deleted; identical files are adopted, different ones are sent
@@ -31,13 +36,18 @@ token>`. Types are in `crates/vaultd-core/src/protocol.rs` (Rust) and
 3. **Pull.** For each remote change: skip it if the device already has that
    blob or has its own edit or delete pending; otherwise download, check the
    hash (git blob sha1, or sha256 for LFS), make sure the local file hasn't
-   changed since the scan, and write it.
+   changed since the scan, and write it. If a file has to be skipped, the
+   device's position doesn't advance, so the next sync tries it again. If
+   the server doesn't know the device's commit, it was restored from an
+   older backup: the device forgets its state, as in step 1, so newer files
+   are never undone.
 4. **Push.** Work out local upserts, deletes and renames (from Obsidian's
    rename events, or by identical content for folder moves). Upload bodies
    the server lacks, then push. The response says, per path, what is on the
    server now and whether that is exactly what the device sent (`accepted`).
    For anything not accepted, the device downloads the server's version,
-   again only if the local file hasn't changed since the scan.
+   again only if the local file hasn't changed since the scan. If it has,
+   what was sent (`sent`) becomes the base of the next edit.
 5. **Pull again** from the commit before the push, to pick up anything
    another device pushed in between.
 
@@ -53,7 +63,8 @@ edit, and every 60 seconds while Obsidian is open.
 | Same note, different parts | Three-way merge (`git merge-file`) against the base | `merged` |
 | Both only added text at the end (daily notes) | Base, then the server's addition, then the device's | `merged` |
 | Same lines changed in a note (`.md`, `.txt`) | Both versions inside the note between git-style markers, each labelled with its device | `marked` |
-| Both created the same new note | The whole of both versions between markers | `marked` |
+| No common base (both created the note, or a device started over), and one version has every line of the other | The fuller version | `merged` |
+| No common base, and they differ | The whole of both versions between markers | `marked` |
 | Same lines changed in any other text file (settings JSON, canvases) | Server's version stays; the device's is saved beside it as `Name (conflict <device> <yyyy-mm-dd hhmm>).json` | `conflict` + `conflict_copy` |
 | Attachment or other binary changed on both | No merge; both kept as above | `conflict` |
 | Edited here, deleted elsewhere | The edit wins; the file comes back | `applied` |
@@ -85,11 +96,15 @@ untouched, device stopped with HTTP 423 until reviewed) when it would:
 
 - delete more than 20 files, or at least 5 files that are more than 5% of
   the vault (`VAULTD_MAX_DELETES`, `VAULTD_MAX_DELETE_FRACTION`), or
-- empty a note that had content.
+- empty more than 2 notes that had content (`VAULTD_MAX_EMPTIED`).
 
 `vaultctl quarantine accept <id>` applies it. `reject <id>` drops it (the
 commit stays at `refs/rejected/<id>`) and tells the device to start over, so
 it gets its files back.
+
+Files over the server's size limit (`VAULTD_MAX_UPLOAD_MB`) and names it
+refuses (backslashes, line breaks) are left out and reported on the device;
+everything else still syncs.
 
 The plugin also refuses a full listing that would remove more than 20 local
 files, and never overwrites a file that changed since the scan.
@@ -112,13 +127,17 @@ files, and never overwrites a file that changed since the scan.
 
 Hidden files and folders except the settings folder; `workspace*.json` and
 `cache` in the settings folder; the plugin's own folder (it holds the
-device token and state); `.trash`; `.DS_Store`; iCloud placeholders; plus
+device token and state); other plugins' `data.json`, which often holds
+tokens, unless "Sync other plugins' settings" is on (BRAT's never is);
+`.trash`; `.DS_Store`; iCloud placeholders; plus
 anything in the plugin's "Leave out" setting.
 
 ## Known limits
 
 - Paths are compared exactly. Two devices creating `Note.md` and `note.md`
-  would collide on a case-insensitive phone or Mac. Rare in practice.
+  would collide on a case-insensitive phone or Mac: the device keeps the one
+  it has and reports the other until one is renamed. Renaming `note.md` to
+  `Note.md` is fine.
 - The file listing is read in full on every sync (sizes and mtimes only;
   contents are hashed only when they change), which is fine for tens of
   thousands of files.

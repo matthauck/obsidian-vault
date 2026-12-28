@@ -28,25 +28,46 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 0
+
+      # main may have moved while the tests ran. Then this run's tests don't
+      # cover it, and the newer push releases it after its own tests.
+      - name: Check that main is what was tested
+        id: tested
+        run: |
+          if git diff --quiet "$GITHUB_SHA" HEAD -- plugin/src plugin/package.json plugin/package-lock.json plugin/esbuild.config.mjs; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main has newer plugin changes; leaving the release to that run"
+          fi
 
       - uses: actions/setup-node@v4
+        if: steps.tested.outputs.ok
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: plugin/package-lock.json
 
       - name: Build the plugin
+        if: steps.tested.outputs.ok
         working-directory: plugin
         run: npm ci && npm run build
 
       - name: Pick the version
         id: v
+        if: steps.tested.outputs.ok
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -67,6 +88,7 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Create the release
+        if: steps.tested.outputs.ok
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.v.outputs.version }}
