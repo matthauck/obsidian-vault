@@ -296,6 +296,30 @@ impl Vault {
         }
     }
 
+    /// Names other devices that haven't been heard from for a week. A phone
+    /// whose plugin got switched off can't say so itself.
+    pub fn silent_devices(&self, except: &str) -> Result<Option<String>> {
+        let mut silent = vec![];
+        for d in store::Registry::load(&self.layout)?.devices {
+            if d.name == except {
+                continue;
+            }
+            let st: Option<store::DeviceState> =
+                store::read_json(&self.layout.device_state(&d.name))?;
+            let days = st
+                .and_then(|s| s.last_seen)
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+                .map(|t| chrono::Local::now().signed_duration_since(t).num_days());
+            if let Some(n) = days.filter(|n| *n >= 7) {
+                silent.push(format!(
+                    "{} hasn't synced for {n} days. Open Obsidian there and check Vault Sync (or, if it is gone: vaultctl device remove).",
+                    d.name
+                ));
+            }
+        }
+        Ok((!silent.is_empty()).then(|| silent.join("\n")))
+    }
+
     pub fn touch_device(&self, device: &str, pushed: bool) -> Result<()> {
         let p = self.layout.device_state(device);
         let mut st: store::DeviceState = store::read_json(&p)?.unwrap_or_default();
@@ -399,7 +423,7 @@ impl Vault {
         }
         let bytes = std::fs::read(&upload).context("reading upload")?;
         let oid = self.git.hash_bytes(&bytes)?;
-        let text = paths::looks_like_text(&bytes).then_some(bytes);
+        let text = (paths::looks_like_text(&bytes) && !paths::is_drawing(path)).then_some(bytes);
         Ok(Ingested {
             oid,
             lfs: None,
@@ -515,7 +539,11 @@ impl Vault {
         for change in &req.changes {
             match change {
                 PushChange::Upsert {
-                    path, base, sha256, ..
+                    path,
+                    base,
+                    prev,
+                    sha256,
+                    ..
                 } => {
                     let asked = path;
                     let path = &work.same_file(asked, None);
@@ -524,6 +552,10 @@ impl Vault {
                         continue;
                     }
                     let ing = self.ingest(path, sha256)?;
+                    let base = &match base {
+                        Some(b) => Some(self.nearest_base(b, prev, &ing)?),
+                        None => None,
+                    };
                     let (was, sent) = (work.oid(path), ing.oid.clone());
                     self.resolve_upsert(&mut work, device, &stamp, path, base.as_deref(), ing)?;
                     work.finish(asked, path, sent);
@@ -555,6 +587,7 @@ impl Vault {
                     from,
                     path,
                     base,
+                    prev,
                     sha256,
                     ..
                 } => {
@@ -565,6 +598,7 @@ impl Vault {
                         continue;
                     }
                     let ing = self.ingest(path, sha256)?;
+                    let base = &self.nearest_base(base, prev, &ing)?;
                     let sent = ing.oid.clone();
                     let cur_from = work.oid(from);
                     let cur_to = work.oid(path);
@@ -648,6 +682,36 @@ impl Vault {
         }
         self.cleanup_uploads(req)?;
         Ok(resp)
+    }
+
+    /// Which version the device's text was made from. Right after a download
+    /// (`base`), an open editor may still save what it had before (one of
+    /// `prev`) plus some typing; taken for an edit of `base`, that would undo
+    /// the other device's edit. The text is nearest to the one it came from.
+    /// If that is unclear it is the oldest: merging then keeps both sides.
+    fn nearest_base(&self, base: &str, prev: &[String], ing: &Ingested) -> Result<String> {
+        let Some(text) = ing.text.as_deref() else {
+            return Ok(base.to_string());
+        };
+        let mut nearest: Option<(usize, &str)> = None;
+        let mut oldest = None;
+        for b in prev.iter().map(String::as_str).chain([base]) {
+            if prev.is_empty() || !store::is_git_oid(b) || !self.git.blob_exists(b)? {
+                continue;
+            }
+            oldest = oldest.or(Some(b));
+            let max = nearest.map_or(MAX_DISTANCE, |(d, _)| d);
+            if let Some(d) = edit_distance(&self.content_of(b)?, text, max) {
+                if nearest.is_none_or(|(n, _)| d < n) {
+                    nearest = Some((d, b));
+                }
+            }
+        }
+        Ok(nearest
+            .map(|(_, b)| b)
+            .or(oldest)
+            .unwrap_or(base)
+            .to_string())
     }
 
     /// True if a note that held `was` is now blank at `path`.
@@ -1203,10 +1267,51 @@ impl Work {
     }
 }
 
+/// Texts further apart than this count as unrelated.
+const MAX_DISTANCE: usize = 4000;
+
+/// How many bytes have to be removed and added to turn `a` into `b` (Myers'
+/// greedy algorithm), or None if more than `max`.
+pub fn edit_distance(a: &[u8], b: &[u8], max: usize) -> Option<usize> {
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let end = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[..a.len() - end], &b[..b.len() - end]);
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max = max.min(a.len() + b.len()) as isize;
+    // far[k]: how far into `a` one gets on diagonal k = x - y.
+    let mid = max + 1;
+    let mut far = vec![0isize; 2 * max as usize + 3];
+    for d in 0..=max {
+        for k in (-d..=d).step_by(2) {
+            let at = (mid + k) as usize;
+            let mut x = if k == -d || (k != d && far[at - 1] < far[at + 1]) {
+                far[at + 1]
+            } else {
+                far[at - 1] + 1
+            };
+            while x < n && x - k < m && a[x as usize] == b[(x - k) as usize] {
+                x += 1;
+            }
+            far[at] = x;
+            if x >= n && x - k >= m {
+                return Some(d as usize);
+            }
+        }
+    }
+    None
+}
+
 /// Both sides only added text at the end (a daily note or a log written
 /// on two devices): keep the base, then the server's addition, then the
 /// device's. git's merge would call this a conflict. Not used when the
-/// base is empty.
+/// base is empty, or when they went on typing its unfinished last line:
+/// then the additions are no lines of their own.
 pub fn append_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     // Two devices creating the same note (say, from a template) is not an
     // append; that stays a conflict copy.
@@ -1224,6 +1329,13 @@ pub fn append_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> 
     }
     if ours.starts_with(theirs) {
         return Some(ours.to_vec());
+    }
+    let own_line = |text: &[u8]| {
+        let added = &text[base.len()..];
+        base.ends_with(b"\n") || added.starts_with(b"\n") || added.starts_with(b"\r\n")
+    };
+    if !own_line(ours) || !own_line(theirs) {
+        return None;
     }
     let mut out = ours.to_vec();
     if !out.ends_with(b"\n") {

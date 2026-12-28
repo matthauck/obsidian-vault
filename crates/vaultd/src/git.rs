@@ -55,6 +55,8 @@ impl Git {
         // A device is told its note is safe once a push returns, so everything
         // is flushed to disk; by default git leaves loose objects to luck.
         c.args(["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync"]);
+        // (A note may be named `:x.md` or `[a].md`; that is no pattern.)
+        c.arg("--literal-pathspecs");
         c.arg("--git-dir").arg(&self.dir);
         c.env("GIT_TERMINAL_PROMPT", "0");
         c.env("LC_ALL", "C");
@@ -436,6 +438,15 @@ impl Git {
         let mut c = with_index(self.cmd());
         c.arg("write-tree");
         let tree = self.ok_str(c, None)?;
+        // git skips names it doesn't like with no more than a warning. Never
+        // tell a device that its file is safe when it isn't in the commit.
+        let stored = self.ls_tree(Some(&tree))?;
+        if let Some((p, _)) = set.iter().find(|(p, e)| stored.get(p) != Some(e)) {
+            bail!("git did not store {p:?}; rename it");
+        }
+        if let Some(p) = remove.iter().find(|p| stored.contains_key(*p)) {
+            bail!("git did not remove {p:?}");
+        }
         if let Some(p) = parent {
             let mut c = self.cmd();
             c.args(["rev-parse"]).arg(format!("{p}^{{tree}}"));

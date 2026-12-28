@@ -78,6 +78,10 @@ describe("sync", () => {
       expect(Object.keys(d.fs.snapshot())).toEqual(["today.md"]);
     }
     // Resolving it is an ordinary edit.
+    // (Nobody solves it within the 4 s in which a save may be an editor's
+    // that hasn't seen the download.)
+    await new Promise((r) => setTimeout(r, 4100));
+    await settle(phone, mac);
     mac.fs.set("today.md", "# Today\n\nplan from both\n\nend\n");
     await settle(mac, phone);
     expect(phone.fs.get("today.md")).toBe("# Today\n\nplan from both\n\nend\n");

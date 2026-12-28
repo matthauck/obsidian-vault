@@ -33,10 +33,13 @@ export interface ChangesResponse {
   changes: RemoteChange[];
 }
 
+/** `prev`: the blobs from before `base` (oldest first), when that was
+ *  downloaded only a moment ago. The server works out which of them the text
+ *  was made from. */
 export type PushChange =
-  | { op: "upsert"; path: string; base: string | null; sha256: string; size: number }
+  | { op: "upsert"; path: string; base: string | null; prev?: string[]; sha256: string; size: number }
   | { op: "delete"; path: string; base: string }
-  | { op: "rename"; from: string; path: string; base: string; sha256: string; size: number };
+  | { op: "rename"; from: string; path: string; base: string; prev?: string[]; sha256: string; size: number };
 
 export interface PushRequest {
   protocol: number;

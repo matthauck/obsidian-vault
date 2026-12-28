@@ -38,6 +38,10 @@ enum Cmd {
         /// Go ahead although symbolic links are left out.
         #[arg(long)]
         skip_symlinks: bool,
+        /// Import although the server already has notes. The folder's version
+        /// then replaces the server's, also where a device wrote a newer one.
+        #[arg(long)]
+        overwrite: bool,
     },
     /// Compare a folder with the server's files (after an import or a first
     /// sync). Exits non-zero on any difference.
@@ -113,9 +117,14 @@ fn main() -> Result<()> {
             device,
             plugin_settings,
             skip_symlinks,
+            overwrite,
         } => {
+            let vault = Vault::open(&cli.data)?;
+            if !overwrite && vault.tree()?.keys().any(|p| !paths::is_server_managed(p)) {
+                bail!("the server already has notes, maybe newer than this folder; pass --overwrite to replace them with the folder's versions");
+            }
             let files = vault_files(&folder, plugin_settings, skip_symlinks)?;
-            import(&Vault::open(&cli.data)?, &folder, &device, files)?
+            import(&vault, &folder, &device, files)?
         }
         Cmd::Verify {
             folder,
@@ -285,6 +294,7 @@ fn import(
         changes.push(PushChange::Upsert {
             path: rel.clone(),
             base: tree.get(rel).map(|e| e.oid.clone()),
+            prev: vec![],
             sha256,
             size,
         });

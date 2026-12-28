@@ -1121,3 +1121,181 @@ fn locks_left_by_a_crash_are_cleared() {
     assert!(!repo.join("refs/heads/main.lock").exists());
     assert!(repo.join("HEAD").exists());
 }
+
+#[tokio::test]
+async fn a_new_or_recreated_mirror_gets_every_attachment() {
+    use vaultd::mirror::{push, MirrorConfig};
+    let f = fixture();
+    let h = f.upload(&f.mac, b"\x00picture").await;
+    f.push(
+        &f.mac,
+        json!([{"op": "upsert", "path": "a.png", "base": null, "sha256": h, "size": 8}]),
+    )
+    .await;
+    let at = |name: &str| f._tmp.path().join(name);
+    let object = |name: &str| {
+        at(name)
+            .join("lfs/objects")
+            .join(&h[..2])
+            .join(&h[2..4])
+            .join(&h)
+    };
+    let init = |name: &str| {
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(at(name))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    let cfg = |name: &str| MirrorConfig {
+        remote: format!("file://{}", at(name).display()),
+        ssh_key: None,
+    };
+    init("one.git");
+    push(&f.vault, &cfg("one.git")).unwrap();
+    assert!(object("one.git").exists());
+    // Another remote.
+    init("two.git");
+    push(&f.vault, &cfg("two.git")).unwrap();
+    assert!(object("two.git").exists());
+    // The same one, made anew.
+    std::fs::remove_dir_all(at("two.git")).unwrap();
+    init("two.git");
+    push(&f.vault, &cfg("two.git")).unwrap();
+    assert!(object("two.git").exists());
+}
+
+#[test]
+fn a_name_git_skips_is_never_reported_as_stored() {
+    use vaultd::git::{Author, Entry};
+    let f = fixture();
+    let oid = f.vault.git.hash_bytes(b"x").unwrap();
+    let entry = Entry {
+        mode: "100644".into(),
+        oid,
+    };
+    let head = f.vault.head().unwrap();
+    let r = f.vault.git.commit_changes(
+        head.as_deref(),
+        &[("GIT~1/a.md".into(), entry)],
+        &[],
+        "m",
+        &Author {
+            name: "t",
+            email: "t@t",
+        },
+    );
+    assert!(r.unwrap_err().to_string().contains("did not store"));
+}
+
+#[tokio::test]
+async fn a_device_that_went_silent_is_named_on_the_others() {
+    let f = fixture();
+    let hello = |t: String| {
+        let f = &f;
+        async move { f.json(&t, "GET", "/api/v1/hello", Value::Null).await.1 }
+    };
+    hello(f.phone.clone()).await;
+    assert!(hello(f.mac.clone()).await["warning"].is_null());
+    let p = f.vault.layout.device_state("iPhone");
+    let mut st: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    st["last_seen"] = json!((chrono::Local::now() - chrono::Duration::days(9)).to_rfc3339());
+    std::fs::write(&p, st.to_string()).unwrap();
+    let w = hello(f.mac.clone()).await["warning"].to_string();
+    assert!(w.contains("iPhone hasn't synced for 9 days"), "{w}");
+}
+
+#[tokio::test]
+async fn drawings_are_never_merged_line_by_line() {
+    let f = fixture();
+    let put = |base: Value, t: &str| json!([{"op": "upsert", "path": "d.excalidraw.md", "base": base, "sha256": sha(t.as_bytes()), "size": t.len()}]);
+    f.upload(&f.mac, b"1\n2\n3\n4\n").await;
+    let (_, v) = f.push(&f.mac, put(Value::Null, "1\n2\n3\n4\n")).await;
+    let base = result(&v, "d.excalidraw.md")["blob"].clone();
+    f.upload(&f.mac, b"1a\n2\n3\n4\n").await;
+    f.push(&f.mac, put(base.clone(), "1a\n2\n3\n4\n")).await;
+    f.upload(&f.phone, b"1\n2\n3\n4b\n").await;
+    let (_, v) = f.push(&f.phone, put(base, "1\n2\n3\n4b\n")).await;
+    assert_eq!(result(&v, "d.excalidraw.md")["status"], "conflict");
+    assert_eq!(f.paths().len(), 2);
+}
+
+#[test]
+fn edit_distances() {
+    use vaultd::vault::edit_distance;
+    let d = |a: &str, b: &str| edit_distance(a.as_bytes(), b.as_bytes(), 100);
+    assert_eq!(d("", ""), Some(0));
+    assert_eq!(d("same", "same"), Some(0));
+    assert_eq!(d("", "abc"), Some(3));
+    assert_eq!(d("abc", ""), Some(3));
+    assert_eq!(d("abcabba", "cbabac"), Some(5));
+    assert_eq!(d("aa", "aaa"), Some(1));
+    assert_eq!(d("one two three", "one 2 three 4"), Some(6));
+    assert_eq!(edit_distance(b"abc", b"xyz", 5), None);
+    assert_eq!(edit_distance(b"abc", b"xyz", 6), Some(6));
+}
+
+#[tokio::test]
+async fn a_save_right_after_a_download_is_an_edit_of_what_it_was_made_from() {
+    // (v1, v2 from the other device, saved here, result)
+    for (v1, v2, saved, want) in [
+        // The editor had not seen v2 yet.
+        (
+            "a\nb\nc\nd\n",
+            "A2\nb\nc\nd\n",
+            "a\nb\nc\nd typed\n",
+            "A2\nb\nc\nd typed\n",
+        ),
+        (
+            "a\nb\nc\nd\n",
+            "A2\nb\nc\nd\n",
+            "a\nb\nc\nd\n",
+            "A2\nb\nc\nd\n",
+        ),
+        // It had: going on in the very line that just arrived.
+        (
+            "a\nb\nc\n",
+            "a\nb from mac\nc\n",
+            "a\nb from mac, phone\nc\n",
+            "a\nb from mac, phone\nc\n",
+        ),
+    ] {
+        let f = fixture();
+        let put = |base: Value, prev: Value, t: &str| json!([{"op": "upsert", "path": "n.md", "base": base, "prev": prev, "sha256": sha(t.as_bytes()), "size": t.len()}]);
+        f.upload(&f.mac, v1.as_bytes()).await;
+        let (_, v) = f.push(&f.mac, put(Value::Null, json!([]), v1)).await;
+        let one = result(&v, "n.md")["blob"].clone();
+        f.upload(&f.mac, v2.as_bytes()).await;
+        let (_, v) = f.push(&f.mac, put(one.clone(), json!([]), v2)).await;
+        let two = result(&v, "n.md")["blob"].clone();
+        f.upload(&f.phone, saved.as_bytes()).await;
+        let (s, v) = f.push(&f.phone, put(two, json!([one]), saved)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let now = f.vault.read_blob(&f.blob("n.md")).unwrap().unwrap();
+        assert_eq!(String::from_utf8(now).unwrap(), want);
+    }
+}
+
+#[tokio::test]
+async fn a_save_made_from_the_middle_one_of_several_downloads() {
+    let f = fixture();
+    let put = |base: Value, prev: Value, t: &str| json!([{"op": "upsert", "path": "n.md", "base": base, "prev": prev, "sha256": sha(t.as_bytes()), "size": t.len()}]);
+    let mut blobs = vec![Value::Null];
+    for t in ["a\nb\nc\n", "a mac1\nb\nc\n", "a mac1 mac2\nb\nc\n"] {
+        f.upload(&f.mac, t.as_bytes()).await;
+        let base = blobs.last().unwrap().clone();
+        let (_, v) = f.push(&f.mac, put(base, json!([]), t)).await;
+        blobs.push(result(&v, "n.md")["blob"].clone());
+    }
+    // The editor had seen the first download, not the second.
+    let saved = "a mac1\nb\nc typed\n";
+    f.upload(&f.phone, saved.as_bytes()).await;
+    f.push(
+        &f.phone,
+        put(blobs[3].clone(), json!([blobs[1], blobs[2]]), saved),
+    )
+    .await;
+    let now = f.vault.read_blob(&f.blob("n.md")).unwrap().unwrap();
+    assert_eq!(String::from_utf8(now).unwrap(), "a mac1 mac2\nb\nc typed\n");
+}

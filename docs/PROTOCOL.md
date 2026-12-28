@@ -51,7 +51,12 @@ the others.
    push. For the others: download, check the hash (git blob sha1, or sha256
    for LFS), and write only if the local file still is what this device last
    synced. For text this check and the write are one step in Obsidian's own
-   file queue, so an open editor can't save in between. If the server doesn't
+   file queue, so an open editor can't save in between. An editor that hasn't
+   noticed the download yet can still save its old text over it a moment
+   later. So for 4 seconds the device remembers the versions from before the
+   download too (`prev`), and sends them along. The server takes the one the text is
+   nearer to as its base; when that is an older one it merges, instead of
+   undoing the other device's edit. If the server doesn't
    know the device's commit, it was restored from an older backup: the device
    forgets its state, as in step 1, so newer files are never undone.
 5. **Push.** Work out local upserts, deletes and renames (from Obsidian's
@@ -72,12 +77,12 @@ edit, and every 60 seconds while Obsidian is open.
 | Server still has the device's base | The change applies | `applied` |
 | Server already has the same content | Nothing to do | `unchanged` |
 | Same note, different parts | Three-way merge (`git merge-file`) against the base | `merged` |
-| Both only added text at the end (daily notes) | Base, then the server's addition, then the device's | `merged` |
+| Both only added lines at the end (daily notes) | Base, then the server's addition, then the device's | `merged` |
 | Same lines changed in a note (`.md`, `.txt`) | Both versions inside the note between git-style markers, each labelled with its device | `marked` |
 | No common base (both created the note, or a device started over), and one version has every line of the other | The fuller version | `merged` |
 | No common base, and they differ | The whole of both versions between markers | `marked` |
 | Same lines changed in any other text file (settings JSON, canvases) | Server's version stays; the device's is saved beside it as `Name (conflict <device> <yyyy-mm-dd hhmm>).json` | `conflict` + `conflict_copy` |
-| Attachment or other binary changed on both | No merge; both kept as above | `conflict` |
+| Attachment, other binary or Excalidraw drawing changed on both | No merge; both kept as above | `conflict` |
 | Edited here, deleted elsewhere | The edit wins; the file comes back | `applied` |
 | Deleted here, edited elsewhere | The edit stays; the device downloads it again | `kept` |
 | Renamed here, edited elsewhere | The edit is merged into the file at its new name | `merged` |
@@ -117,7 +122,8 @@ commit stays at `refs/rejected/<id>`) and tells the device to start over, so
 it gets its files back.
 
 Files over the server's size limit (`VAULTD_MAX_UPLOAD_MB`) and names it
-refuses (backslashes, line breaks, a part longer than 255 bytes) are left
+refuses (backslashes, line breaks, a part longer than 255 bytes, spellings
+of `.git`) are left
 out and reported on the device; everything else still syncs.
 
 The plugin also refuses a full listing that would remove more than 20 local

@@ -86,6 +86,11 @@ pub enum PushChange {
         path: String,
         /// Server blob the device last saw at this path; None for a new file.
         base: Option<String>,
+        /// Blobs the device had until a moment ago (oldest first), when it
+        /// downloaded `base`. An open editor may have saved text made from one
+        /// (see `nearest_base` in vaultd).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prev: Vec<String>,
         sha256: String,
         size: u64,
     },
@@ -98,6 +103,9 @@ pub enum PushChange {
         path: String,
         /// Server blob the device last saw at `from`.
         base: String,
+        /// As for `Upsert`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prev: Vec<String>,
         sha256: String,
         size: u64,
     },

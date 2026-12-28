@@ -3,6 +3,7 @@
 services:
   vaultd:
     image: ghcr.io/matthauck/obsidian-sync:latest
+    container_name: vaultd
     restart: unless-stopped
     ports:
       - "8384:8384"

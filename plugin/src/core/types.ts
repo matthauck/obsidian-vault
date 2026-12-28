@@ -50,6 +50,16 @@ export interface FileRecord {
   /** Local size and mtime when recorded, to skip re-hashing. */
   size: number;
   mtime: number;
+  /**
+   * Set when a download replaced the text here, until the file is seen
+   * unchanged a moment later: the blobs from before it, and when. An open
+   * editor may not have noticed the download yet, and its autosave then puts
+   * the old text back with what was typed. Such a save is an edit of one
+   * of `prev`, not of `blob`; taken for the latter it would undo the other device's
+   * edit. The server finds out which it is.
+   */
+  prev?: string[];
+  prevAt?: number;
 }
 
 /** What the server has at a path; `blob` null: nothing. */

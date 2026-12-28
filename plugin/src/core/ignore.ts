@@ -17,8 +17,14 @@ const bytes = (s: string) => new TextEncoder().encode(s).length;
 export function invalidPath(path: string): string | null {
   if (/[\\\0\n\r]/.test(path)) return "its name has a backslash or line break";
   if (bytes(path) > 1024 || path.split("/").some((p) => bytes(p) > 255)) return "its name is too long";
+  if (path.split("/").some(isGitName)) return "git keeps this name for itself; rename it";
   if (canonical(path) !== path) return "its name has special spaces or split accents; rename it";
   return null;
+}
+
+function isGitName(part: string): boolean {
+  const seen = part.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, "");
+  return /^(\.git|git~1)$/i.test(seen.split(":")[0].replace(/[ .]+$/, ""));
 }
 
 export interface IgnoreOptions {

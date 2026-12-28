@@ -80,6 +80,10 @@ const SAVE_EVERY = 100;
  *  and too big to hold twice in a phone's memory. */
 const BIG = 5 * 1024 * 1024;
 
+/** By then an open editor has saved (after 2 s) or taken over a download. */
+export const EDITOR_SETTLES_MS = 4000;
+const MAX_PREV = 8;
+
 export class SyncEngine {
   private state: SyncState | null = null;
   private pendingRenames: { from: string; to: string }[] = [];
@@ -94,13 +98,33 @@ export class SyncEngine {
   /** Pushes the server refused, and what was refused, so that the same body
    *  isn't uploaded again every minute. */
   private refused = new Map<string, { key: string; why: string }>();
+  private store: StateStore;
+  private stopped = false;
 
   constructor(
     private fs: VaultFs,
     private t: Transport,
-    private store: StateStore,
+    store: StateStore,
     private opts: EngineOptions,
-  ) {}
+  ) {
+    this.store = {
+      load: () => store.load(),
+      save: async (st) => {
+        this.goOn();
+        await store.save(st);
+      },
+    };
+  }
+
+  /** Ends a running sync at its next step, for when another engine takes
+   *  over (the plugin was reloaded or its settings changed). */
+  stop() {
+    this.stopped = true;
+  }
+
+  private goOn() {
+    if (this.stopped) throw new OfflineError("this sync was ended");
+  }
 
   private log(msg: string) {
     this.opts.log?.(msg);
@@ -260,6 +284,11 @@ export class SyncEngine {
       if (rec && rec.sha256 === sha) {
         rec.size = f.size;
         rec.mtime = f.mtime;
+        // (A clock set back must not keep it forever.)
+        if (rec.prevAt !== undefined && Math.abs(Date.now() - rec.prevAt) >= EDITOR_SETTLES_MS) {
+          delete rec.prev;
+          delete rec.prevAt;
+        }
       }
       scan.set(path, { size: f.size, mtime: f.mtime, sha256: sha });
     }
@@ -360,6 +389,7 @@ export class SyncEngine {
       if (loc) {
         if (loc.sha256 !== rec.sha256) return false; // edited here: the edit goes out in the push
         if (!(await this.unchangedSinceScan(path, scan))) return false;
+        this.goOn();
         this.opts.onLocalWrite?.(this.disk(path));
         await this.fs.remove(this.disk(path));
         scan.delete(path);
@@ -383,18 +413,20 @@ export class SyncEngine {
       addProblem(report, path, invalid);
       return false;
     }
-    if (!loc && (await this.fs.stat(this.disk(path)))) {
+    const inTheWay = loc ? null : await this.fs.stat(this.disk(path));
+    if (inTheWay) {
       const twin = [...scan.keys()].find((p) => p !== path && fold(p) === fold(path));
       // (A file that is new here is about to be pushed; the server then makes
       // the two one.)
       if (twin && st.files[twin]) addProblem(report, path, `this device can't tell it apart from ${twin}; rename one of them`);
-      if (!twin) addProblem(report, path, IN_THE_WAY);
+      // (A file made since the scan is just new, and seen by the next one.)
+      if (!twin && inTheWay.mtime < Date.now() - 60_000) addProblem(report, path, IN_THE_WAY);
       return false;
     }
     if (!(await this.write(st, scan, path, want, await this.download(path, want)))) {
       // An edit made meanwhile just waits, but something that was no file in
       // the scan (an empty folder with this name) would stay in the way.
-      if (!loc) addProblem(report, path, IN_THE_WAY);
+      if (!loc && !(await this.fs.stat(this.disk(path)))) addProblem(report, path, IN_THE_WAY);
       return false;
     }
     report.downloaded.push(path);
@@ -432,12 +464,12 @@ export class SyncEngine {
   }
 
   /**
-   * Phones write big files in pieces, so being killed can leave the first
-   * part of one. That is no edit; without this it would come back as a
-   * broken conflict copy.
+   * Files are written in pieces (of 512 KB on a Mac), so being killed can
+   * leave only the first part of one. That is no edit; without this the note
+   * would be cut short everywhere.
    */
   private async repairTorn(st: SyncState, scan: Scan, path: string, want: RemoteFile, loc: Local): Promise<boolean> {
-    if (!want.size || want.size < BIG || loc.size >= want.size) return false;
+    if (!want.size || loc.size >= want.size) return false;
     const data = await this.download(path, want);
     if ((await sha256Hex(data.slice(0, loc.size))) !== loc.sha256) return false;
     return this.write(st, scan, path, want, data);
@@ -465,6 +497,7 @@ export class SyncEngine {
       expect = await this.fs.read(disk);
       if ((await sha256Hex(expect)) !== loc.sha256) return false;
     }
+    this.goOn();
     this.opts.onLocalWrite?.(disk);
     const stat = await this.fs.write(disk, data, expect);
     if (!stat) return false;
@@ -472,7 +505,14 @@ export class SyncEngine {
     // The stat may already be that of a save by the user right after our
     // write. Not trusting it makes the next scan look at the content.
     const trust = data.byteLength >= BIG && stat.size === data.byteLength;
+    const old = st.files[path];
     st.files[path] = { blob: want.blob as string, sha256, size: trust ? stat.size : -1, mtime: trust ? stat.mtime : -1 };
+    if (old && loc && !want.lfs) {
+      // (Of several downloads in a row, the editor may have missed them all.)
+      const again = old.prevAt !== undefined && Math.abs(Date.now() - old.prevAt) < EDITOR_SETTLES_MS;
+      st.files[path].prev = [...(again ? (old.prev ?? []) : []), old.blob].slice(-MAX_PREV);
+      st.files[path].prevAt = Date.now();
+    }
     scan.set(path, { size: stat.size, mtime: stat.mtime, sha256 });
     this.hashCache.delete(path);
     return true;
@@ -501,7 +541,7 @@ export class SyncEngine {
 
     const rename = (from: string, to: string) => {
       const loc = scan.get(to) as Local;
-      changes.push({ op: "rename", from, path: to, base: st.files[from].blob, sha256: loc.sha256, size: loc.size });
+      changes.push({ op: "rename", from, path: to, base: st.files[from].blob, prev: st.files[from].prev, sha256: loc.sha256, size: loc.size });
       missing.delete(from);
       untracked.delete(to);
     };
@@ -530,7 +570,7 @@ export class SyncEngine {
     for (const [path, loc] of scan) {
       const rec = st.files[path];
       if (rec && rec.sha256 !== loc.sha256) {
-        changes.push({ op: "upsert", path, base: rec.blob, sha256: loc.sha256, size: loc.size });
+        changes.push({ op: "upsert", path, base: rec.blob, prev: rec.prev, sha256: loc.sha256, size: loc.size });
       }
     }
     for (const path of untracked) {
@@ -585,6 +625,7 @@ export class SyncEngine {
         } catch (e) {
           if (stopsSync(e)) throw e;
           failed.add(sha);
+          if (!(await this.fs.stat(this.disk(path)))) continue; // deleted meanwhile
           addProblem(report, path, `can't be uploaded (${message(e)})`);
         }
       }
@@ -602,6 +643,7 @@ export class SyncEngine {
       st.inflight = { id, changes, renames: renames.filter((r) => sending.has(r.to)) };
       st.renames = renames.filter((r) => !sending.has(r.to));
       await this.store.save(st);
+      this.goOn();
       return this.t.push({ protocol: PROTOCOL_VERSION, id, changes });
     };
     try {
@@ -651,6 +693,9 @@ export class SyncEngine {
       const blob = r.accepted ? r.blob : r.sent;
       // Stored under another name: here it goes, and that one comes.
       if (r.status === "moved") st.todo[r.path] = { blob: null };
+      // The server's version is to come. Not left to the pull: it only lists
+      // what changed since `head`, and this may be what was there already.
+      else if (!r.accepted) st.todo[r.path] = r.blob ? { blob: r.blob, lfs: r.lfs ?? undefined } : { blob: null };
       if (mine === null || !blob) delete st.files[r.path];
       else st.files[r.path] = record(blob, mine, scan.get(r.path));
     }

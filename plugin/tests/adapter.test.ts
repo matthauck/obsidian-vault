@@ -105,3 +105,109 @@ it("killed after a download, then edited before the next sync: no text twice", a
   await settle();
   for (const d of [mac, phone]) expect(d.u.get("log.md")).toBe("base\nfrom mac\nmac again\nfrom phone\n");
 });
+
+it("an open editor saving its old text over a download doesn't undo the other device", async () => {
+  const text = (mac: string, phone: string) => `1${mac}\n2\n3\n4\n5${phone}\n`;
+  mac.u.set("a.md", text("", ""));
+  await settle();
+  mac.u.set("a.md", text(" mac", ""));
+  await mac.sync();
+  // The autosave comes right after the download was written, before the
+  // editor has seen it.
+  phone.a.hooks.afterWrite = (p) => {
+    if (p === "a.md") phone.u.set("a.md", text("", " typed"));
+  };
+  await phone.sync();
+  phone.a.hooks.afterWrite = undefined;
+  await settle();
+  for (const d of [mac, phone]) expect(d.u.get("a.md")).toBe(text(" mac", " typed"));
+});
+
+it("later on, taking out what the other device wrote is a normal edit", async () => {
+  mac.u.set("a.md", "1\n");
+  await settle();
+  mac.u.set("a.md", "1\nunwanted\n");
+  await mac.sync();
+  await phone.sync();
+  await new Promise((r) => setTimeout(r, 4100));
+  await phone.sync();
+  phone.u.set("a.md", "1\n");
+  await settle();
+  for (const d of [mac, phone]) expect(d.u.get("a.md")).toBe("1\n");
+});
+
+it("a note that was only half written when the app died is not a cut", async () => {
+  const lines = Array.from({ length: 30_000 }, (_, i) => `line ${i} of a long log`);
+  mac.u.set("log.md", lines.join("\n"));
+  await settle();
+  lines[3] = "changed on the Mac";
+  mac.u.set("log.md", lines.join("\n"));
+  await mac.sync();
+  phone.killAfterWrite(0);
+  await phone.sync().catch(() => {});
+  writeFileSync(join(phone.a.root, "log.md"), lines.join("\n").slice(0, 512 * 1024));
+  phone.connect(s);
+  await settle();
+  for (const d of [mac, phone]) expect(d.u.get("log.md")).toBe(lines.join("\n"));
+});
+
+it("two devices typing on in the same unfinished line get a conflict, not a mix", async () => {
+  mac.u.set("a.md", "- pay 1");
+  await settle();
+  mac.u.set("a.md", "- pay 15 to Bob");
+  phone.u.set("a.md", "- pay 120 to Ann");
+  await settle();
+  for (const d of [mac, phone]) for (const t of ["- pay 15 to Bob", "- pay 120 to Ann", "<<<<<<<"]) expect(d.u.get("a.md")).toContain(t);
+});
+
+it("a name git won't store is reported", async () => {
+  mac.u.set("GIT~1/a.md", "a\n");
+  mac.u.set("ok.md", "ok\n");
+  const r = await mac.sync();
+  expect(r.problems.join()).toContain("GIT~1/a.md: git keeps this name");
+  expect(r.pushed).toEqual(["ok.md"]);
+});
+
+it("a sync that was ended writes nothing more", async () => {
+  mac.u.set("a.md", "a\n");
+  await mac.sync();
+  const run = phone.sync();
+  phone.engine.stop();
+  await expect(run).rejects.toThrow("ended");
+  expect(phone.u.ls()).toEqual([]);
+  phone.connect(s);
+  await phone.sync();
+  expect(phone.u.get("a.md")).toBe("a\n");
+});
+
+it("an open editor putting back the old text, with nothing typed, gets the new one again", async () => {
+  mac.u.set("a.md", "old\nrest\n");
+  mac.u.set("b.json", '{\n  "size": 14,\n  "spell": true\n}\n');
+  await settle();
+  mac.u.set("a.md", "new\nrest\n");
+  mac.u.set("b.json", '{\n  "size": 18,\n  "spell": true\n}\n');
+  await mac.sync();
+  phone.a.hooks.afterWrite = (p) => {
+    if (p === "a.md") phone.u.set("a.md", "old\nrest\n");
+    if (p === "b.json") phone.u.set("b.json", '{\n  "size": 16,\n  "spell": true\n}\n');
+  };
+  await phone.sync();
+  phone.a.hooks.afterWrite = undefined;
+  await settle();
+  for (const d of [mac, phone]) {
+    expect(d.u.get("a.md")).toBe("new\nrest\n");
+    expect(d.u.get("b.json")).toBe('{\n  "size": 18,\n  "spell": true\n}\n');
+    expect(d.u.ls()).toHaveLength(3); // the phone's settings are in a copy
+  }
+});
+
+it("a folder that became a file here holds up nothing", async () => {
+  mac.u.set("F/a.md", "a\n");
+  await settle();
+  rmSync(join(phone.a.root, "F"), { recursive: true });
+  phone.u.set("F", "a file\n");
+  phone.u.set("ok.md", "ok\n");
+  await phone.sync();
+  expect(onServer("ok.md")).toBe("ok\n");
+  expect(onServer("F")).toBe("a file\n");
+});

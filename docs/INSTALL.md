@@ -4,6 +4,12 @@ The order follows the plan: server first, then a test vault on the Mac,
 then a test vault on the iPhone, and only then the real vault. Nothing here
 touches the iCloud vault until step 9, and even then its files stay.
 
+**File dates don't come along.** Sync carries names and contents, not dates:
+in the new vaults every note is created and modified on the day it first
+synced there. Sorting by date, and Dataview's `file.ctime` and `file.mtime`,
+start over. The backup of step 5 keeps the old dates. If you depend on them,
+write them into the notes' properties first.
+
 ## 1. The image and the plugin release
 
 Both publish themselves from `main`, once the tests pass. Every push that changes the plugin
@@ -30,6 +36,7 @@ compose (or `docker compose up -d` from a shell):
 services:
   vaultd-test:
     image: ghcr.io/matthauck/obsidian-sync:latest
+    container_name: vaultd-test
     restart: unless-stopped
     ports: ["8385:8384"]
     volumes:
@@ -105,9 +112,10 @@ so check first.
    file. Both commands have to succeed:
    ```bash
    B="$HOME/vault-backup-$(date +%F)"
-   mkdir -p "$B" && rsync -a "$VAULT/" "$B/Notes/" && echo COPIED
+   mkdir -p "$B" && ditto "$VAULT" "$B/Notes" && echo COPIED
    scripts/check-copy.sh "$VAULT" "$B/Notes"      # must end with SAME
    ```
+   (`ditto` also keeps the dates the notes were created; `rsync` doesn't.)
    If `COPIED` or `SAME` is missing, stop: the backup is not complete.
 4. Pack it, and keep both untouched until long after the migration:
    ```bash
@@ -150,7 +158,9 @@ so check first.
    scripts/check-copy.sh --notes "$B/Notes" ~/Notes-test
    ```
    Your other plugins have to be turned on by hand on each device; which
-   ones are on is not synced.
+   ones are on is not synced. Their settings aren't either, unless you turn
+   on "Sync other plugins' settings". To carry them over, copy each
+   `.obsidian/plugins/<name>/data.json` from the backup.
 6. Use it alongside the real vault for a week. Edit, rename, add images.
    Each sync is a commit authored "laptop":
    `docker exec vaultd-test git --git-dir /data/repo.git log --stat -5`.
@@ -202,11 +212,14 @@ so check first.
    ```
    vaultd pushes LFS objects, then `main`, a minute after edits settle.
    `vaultctl status` shows the last mirror time or error.
+4. Try the restore once, so you know that the backup is one: follow "The NAS
+   died" in [RESTORE.md](RESTORE.md) in a scratch folder, up to
+   `vaultctl check`.
 
 ## 9. Move the real vault
 
 1. Close Obsidian on every device. Take a fresh backup (step 5).
-2. Start the real instance (same compose as step 2, named `vaultd`, port
+2. Start the real instance (same compose as step 2, with `vaultd` as service and `container_name`, port
    8384, `data/` instead of `data-test/`, plus the mirror settings), point
    its HTTPS name (e.g. `vault.example.com`) at it, import the fresh copy
    and verify, as in step 6.1.
@@ -230,6 +243,7 @@ so check first.
   plus a hash check of every attachment). It exits non-zero on a problem.
 - Periodic ZFS snapshots of the `vaultd` dataset give you a second copy
   beside GitHub.
+- If a device hasn't synced for a week, the others say so.
 - If the mirror has failed for a day, devices show "⚠ Synced, see details"
   with the error.
 - vaultd packs the repo itself (daily, when needed) and never drops history.

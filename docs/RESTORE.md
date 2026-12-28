@@ -51,14 +51,23 @@ mkdir -p data && git clone --bare git@github.com:you/notes.git data/repo.git
 git --git-dir data/repo.git lfs fetch --all
 ```
 
-Then start vaultd on it and add the devices again. vaultd gives the
+This needs git-lfs on the machine you run it on. Both commands have to
+succeed. Then start vaultd on it and check that everything is there before
+any device connects:
+
+```bash
+docker exec vaultd vaultctl check      # must say OK
+```
+
+Then add the devices again. vaultd gives the
 restored repo a new server id, so devices see it and start over safely: identical files are kept
 as they are, and anything that differs is sent up and kept as a conflict (markers in a
 note, a copy beside any other file).
 Nothing is deleted from a device.
 
 If the mirror is gone too, restore the `vaultd` dataset from a ZFS snapshot,
-or import a device's vault folder with `vaultctl import`.
+or import a device's vault folder with `vaultctl import` into an empty
+server (it refuses one that already has notes).
 
 After going back to a snapshot, devices notice that the server is older than
 they are and start over: notes written since the snapshot are sent up again,

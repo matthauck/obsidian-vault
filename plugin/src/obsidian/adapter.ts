@@ -136,7 +136,10 @@ export class ObsidianFs implements VaultFs {
   }
 
   async stat(path: string): Promise<FileStat | null> {
-    const st = await this.app.vault.adapter.stat(path);
+    const st = await this.app.vault.adapter.stat(path).catch((e: { code?: string }) => {
+      if (e?.code === "ENOTDIR") return null; // a file is where its folder was
+      throw e;
+    });
     if (!st || st.type !== "file") return null;
     return { path, size: st.size, mtime: st.mtime };
   }

@@ -71,7 +71,7 @@ pub fn validate(path: &str) -> Result<(), PathError> {
             "" => return bad("empty component"),
             "." | ".." => return bad("dot component"),
             _ if part.len() > MAX_NAME => return bad("a name in it is too long"),
-            _ if part.eq_ignore_ascii_case(".git") => return bad(".git component"),
+            _ if is_git_name(part) => return bad("git keeps this name for itself"),
             _ => {}
         }
     }
@@ -82,6 +82,21 @@ pub fn validate(path: &str) -> Result<(), PathError> {
         return bad("not in canonical form (composed accents, plain spaces)");
     }
     Ok(())
+}
+
+/// Names git refuses to store, because on some disks they are `.git`: other
+/// case, Windows' short name, trailing dots and spaces, streams, and letters
+/// a Mac doesn't see. (Mirrored by `invalidPath` in the plugin.)
+fn is_git_name(part: &str) -> bool {
+    let seen: String = part
+        .chars()
+        .filter(|c| {
+            !matches!(*c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect();
+    let name = seen.split(':').next().unwrap_or("");
+    let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    name == ".git" || name == "git~1"
 }
 
 pub fn is_server_managed(path: &str) -> bool {
@@ -153,7 +168,13 @@ pub fn looks_like_text(bytes: &[u8]) -> bool {
 /// file. Everything else (settings JSON, canvases, binaries) gets a
 /// conflict copy beside it, because markers would break it.
 pub fn takes_conflict_markers(path: &str) -> bool {
-    matches!(extension(path).as_deref(), Some("md" | "txt"))
+    !is_drawing(path) && matches!(extension(path).as_deref(), Some("md" | "txt"))
+}
+
+/// Excalidraw keeps a drawing as packed data inside a note. Merging two
+/// versions line by line would break it, so they are kept side by side.
+pub fn is_drawing(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".excalidraw.md")
 }
 
 /// Markdown files get the truncation guard.

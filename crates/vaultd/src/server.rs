@@ -208,6 +208,10 @@ async fn hello(
         } else {
             None
         };
+        let warning = [warning, v.silent_devices(&device)?]
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| format!("{a}\n{b}"));
         Ok(Json(Hello {
             protocol: PROTOCOL_VERSION,
             server_version: env!("CARGO_PKG_VERSION").into(),

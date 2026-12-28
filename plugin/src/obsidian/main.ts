@@ -1,5 +1,5 @@
 import { Notice, Plugin, TAbstractFile } from "obsidian";
-import { OfflineError, ServerError, StoppedError, SyncEngine, type SyncReport } from "../core/engine";
+import { EDITOR_SETTLES_MS, OfflineError, ServerError, StoppedError, SyncEngine, type SyncReport } from "../core/engine";
 import { HttpTransport } from "../core/http";
 import { makeIgnore } from "../core/ignore";
 import type { Hello } from "../core/protocol";
@@ -38,6 +38,7 @@ export default class VaultSyncPlugin extends Plugin {
   /** Paths the engine just wrote, so their vault events don't trigger a sync. */
   private ourWrites = new Map<string, number>();
   private stopped = false;
+  private unloaded = false;
   /** Problems already shown, so each gets one notice, not one a minute. */
   private shown = new Set<string>();
 
@@ -72,7 +73,8 @@ export default class VaultSyncPlugin extends Plugin {
         }),
       );
       this.registerDomEvent(document, "visibilitychange", () => {
-        if (document.visibilityState === "visible") this.syncNow();
+        // When the app goes away, send an edit that was still waiting.
+        if (document.visibilityState === "visible" || this.debounce !== null) this.syncNow();
       });
       this.registerDomEvent(window, "online", () => this.syncNow());
       this.restartTimer();
@@ -81,6 +83,8 @@ export default class VaultSyncPlugin extends Plugin {
   }
 
   override onunload() {
+    this.unloaded = true;
+    this.engine?.stop();
     if (this.timer !== null) window.clearInterval(this.timer);
     if (this.debounce !== null) window.clearTimeout(this.debounce);
   }
@@ -91,6 +95,7 @@ export default class VaultSyncPlugin extends Plugin {
 
   async saveSettings() {
     await this.saveData(this.settings);
+    this.engine?.stop();
     this.engine = null; // rebuilt with the new settings on the next sync
     this.stopped = false;
     this.restartTimer();
@@ -143,7 +148,14 @@ export default class VaultSyncPlugin extends Plugin {
     const t = this.ourWrites.get(path);
     if (t !== undefined && Date.now() - t < 5000) return;
     if (this.debounce !== null) window.clearTimeout(this.debounce);
-    this.debounce = window.setTimeout(() => this.syncNow(), this.settings.debounceSec * 1000);
+    this.syncIn(this.settings.debounceSec * 1000);
+  }
+
+  private syncIn(ms: number) {
+    this.debounce = window.setTimeout(() => {
+      this.debounce = null;
+      this.syncNow();
+    }, ms);
   }
 
   /** The state and the last finished sync, in words. */
@@ -153,9 +165,9 @@ export default class VaultSyncPlugin extends Plugin {
   }
 
   /** A notice for something new; the same text isn't repeated every minute. */
-  private tell(text: string) {
-    if (this.shown.has(text)) return;
-    this.shown.add(text);
+  private tell(text: string, key = text) {
+    if (this.shown.has(key)) return;
+    this.shown.add(key);
     new Notice(`Vault Sync: ${text}`, 20000);
   }
 
@@ -169,6 +181,7 @@ export default class VaultSyncPlugin extends Plugin {
 
   /** Runs a sync, or queues one more if a sync is already running. */
   syncNow() {
+    if (this.unloaded) return;
     if (!this.configured()) return this.setStatus("setup");
     if (this.running) {
       this.again = true;
@@ -186,12 +199,18 @@ export default class VaultSyncPlugin extends Plugin {
 
   private async runOnce() {
     this.setStatus("syncing");
+    const engine = this.getEngine();
     try {
-      const report = await this.getEngine().sync();
+      const report = await engine.sync();
       this.stopped = false;
+      // Look once more soon after a download: an open editor may have saved
+      // over it without knowing (see FileRecord.prev).
+      if (report.downloaded.length && this.debounce === null) this.syncIn(EDITOR_SETTLES_MS + 500);
       this.afterSync(report);
     } catch (e) {
-      await this.onError(e);
+      // Settings changed meanwhile: start again with the new ones.
+      if (engine !== this.engine) this.again = true;
+      else await this.onError(e);
     }
   }
 
@@ -225,13 +244,14 @@ export default class VaultSyncPlugin extends Plugin {
   }
 
   private async onError(e: unknown) {
+    if (this.unloaded) return;
     const msg = (e as Error)?.message ?? String(e);
     if (e instanceof OfflineError) {
       this.setStatus("offline", `Can't reach the server; edits wait here and sync later. (${msg})`);
       const last = await this.getEngine().lastSync();
       if (last === undefined) this.tell(`Can't reach the server, so nothing has synced yet. (${msg})`);
       else if (Date.now() - last > STALE_MS) {
-        this.tell(`Nothing has synced since ${new Date(last).toLocaleString()}: the server can't be reached.`);
+        this.tell(`Nothing has synced since ${new Date(last).toLocaleString()}: the server can't be reached.`, `stale ${new Date().toDateString()}`);
       }
       return;
     }
