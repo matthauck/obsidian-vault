@@ -146,8 +146,7 @@ describe("guards", () => {
     await expect(phone.sync()).rejects.toThrow(/quarantined/);
     server.ctl("quarantine", "reject", quarantineId());
     phone.fs.failAfterWrites = 3;
-    await expect(phone.sync()).rejects.toThrow("simulated crash");
-    phone.fs.failAfterWrites = null;
+    await expect(phone.sync()).rejects.toThrow("killed");
     phone.connect(server);
     await settle(phone);
     expect(phone.fs.files.size).toBe(40);
@@ -197,28 +196,59 @@ describe("files that need another try", () => {
       phone.fs.set(from, "text\n");
       await settle(phone, mac);
       phone.fs.move(from, to);
+      phone.engine.noteRename(from, to);
       await settle(phone, mac);
       expect([...phone.fs.files.keys()]).toEqual([to]);
       expect([...mac.fs.files.keys()]).toEqual([to]);
     });
   }
 
-  it("reports two files this device can't tell apart, and keeps the one it has", async () => {
+  it("two files whose names differ only in case become one, with both texts", async () => {
     ignoreCase(mac.fs);
     phone.fs.set("note.md", "one\n");
     await settle(phone, mac);
-    phone.fs.set("Note.md", "two\n");
+    phone.fs.set("Note.md", "two\n"); // (only possible on a disk that minds case)
     phone.fs.set("other.md", "x\n");
-    await phone.sync();
-    const r = await mac.sync();
-    expect(r.problems.join()).toContain("can't tell it apart from note.md");
-    expect(mac.fs.get("note.md")).toBe("one\n");
-    expect(mac.fs.get("other.md")).toBe("x\n");
-    // Fixed on the other device: the file arrives.
-    phone.fs.move("Note.md", "second.md");
     await settle(phone, mac);
-    expect(mac.fs.get("second.md")).toBe("two\n");
-    expect((await mac.sync()).problems).toEqual([]);
+    for (const d of [phone, mac]) {
+      expect([...d.fs.files.keys()].sort()).toEqual(["note.md", "other.md"]);
+      expect(d.fs.get("note.md")).toContain("one\n");
+      expect(d.fs.get("note.md")).toContain("two\n");
+      expect((await d.sync()).problems).toEqual([]);
+    }
+  });
+
+  it("both devices make a note whose name differs in case, at the same time", async () => {
+    ignoreCase(mac.fs);
+    ignoreCase(phone.fs);
+    phone.fs.set("Trips/Rome.md", "from phone\n");
+    mac.fs.set("trips/rome.md", "from mac\n");
+    await settle(phone, mac);
+    expect(server.git("ls-tree", "-r", "--name-only", "main").match(/rome/gi)).toHaveLength(1);
+    for (const d of [phone, mac]) {
+      expect(d.fs.files.size).toBe(1);
+      const [text] = [...d.fs.files.keys()].map((p) => d.fs.get(p));
+      expect(text).toContain("from phone");
+      expect(text).toContain("from mac");
+      expect((await d.sync()).problems).toEqual([]);
+    }
+  });
+
+  it("an edit made here lands in the note whose name changed case elsewhere", async () => {
+    ignoreCase(mac.fs);
+    ignoreCase(phone.fs);
+    phone.fs.set("note.md", "1\n2\n3\n4\n5\n");
+    await settle(phone, mac);
+    phone.fs.move("note.md", "Note.md");
+    phone.engine.noteRename("note.md", "Note.md");
+    phone.fs.set("Note.md", "1 phone\n2\n3\n4\n5\n");
+    await phone.sync();
+    mac.fs.set("note.md", "1\n2\n3\n4\n5 mac\n");
+    await settle(mac, phone);
+    for (const d of [phone, mac]) {
+      expect([...d.fs.files.keys()]).toEqual(["Note.md"]);
+      expect(d.fs.get("Note.md")).toBe("1 phone\n2\n3\n4\n5 mac\n");
+    }
   });
 });
 

@@ -65,6 +65,14 @@ async fn main() -> Result<()> {
     vault.guard.max_delete_fraction = args.max_delete_fraction;
     vault.guard.max_emptied = args.max_emptied;
 
+    {
+        let _lock = vault.lock()?;
+        let n = vault.git.clear_stale_locks()?;
+        if n > 0 {
+            tracing::warn!(n, "removed lock files left by an interrupted git");
+        }
+    }
+
     let mut cfg = ServerConfig {
         max_upload_bytes: args.max_upload_mb * 1024 * 1024,
         ..Default::default()

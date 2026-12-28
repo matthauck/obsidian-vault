@@ -39,6 +39,9 @@ export class SettingsTab extends PluginSettingTab {
     const s = this.plugin.settings;
     containerEl.empty();
 
+    const status = new Setting(containerEl).setName("Status");
+    void this.plugin.describe().then((d) => status.setDesc(d));
+
     new Setting(containerEl)
       .setName("Server URL")
       .setDesc("Your vaultd address, e.g. https://vault.example.com. Use HTTPS so large attachments can stream.")
@@ -89,7 +92,7 @@ export class SettingsTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Sync the settings folder")
-      .setDesc("Themes, plugins, hotkeys and app settings. Window layout is never synced.")
+      .setDesc("Themes, plugin files, hotkeys and app settings. Window layout and which plugins are turned on are never synced.")
       .addToggle((t) =>
         t.setValue(s.syncConfigDir).onChange(async (v) => {
           s.syncConfigDir = v;

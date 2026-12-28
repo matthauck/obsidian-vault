@@ -1,6 +1,6 @@
 // VaultFs, StateStore and HttpClient on top of Obsidian's APIs.
 
-import { normalizePath, requestUrl, TFile, TFolder, type App } from "obsidian";
+import { requestUrl, TFile, TFolder, type App } from "obsidian";
 import type { HttpClient } from "../core/http";
 import { PLUGIN_ID } from "../core/ignore";
 import { emptyState, type FileStat, type StateStore, type SyncState, type VaultFs } from "../core/types";
@@ -71,30 +71,55 @@ export class ObsidianFs implements VaultFs {
     }
   }
 
-  async write(path: string, data: ArrayBuffer): Promise<FileStat> {
-    path = normalizePath(path);
+  async write(path: string, data: ArrayBuffer, expect: ArrayBuffer | null | "unchecked"): Promise<FileStat | null> {
     await this.ensureParent(path);
-    if (this.inConfig(path)) {
-      await this.app.vault.adapter.writeBinary(path, data);
-    } else {
-      const f = this.app.vault.getAbstractFileByPath(path);
-      if (f instanceof TFile) await this.app.vault.modifyBinary(f, data);
-      else await this.app.vault.createBinary(path, data);
+    const adapter = this.app.vault.adapter;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (expect === null) {
+      if (await adapter.exists(path)) return null;
+      if (this.inConfig(path)) await adapter.writeBinary(path, data);
+      else await this.app.vault.createBinary(path, data); // (throws if it exists)
+    } else if (!(await this.replace(path, file instanceof TFile ? file : null, data, expect))) {
+      return null;
     }
-    const st = await this.app.vault.adapter.stat(path);
-    if (!st) throw new Error(`wrote ${path} but can't stat it`);
+    const st = await adapter.stat(path);
+    if (!st) throw new Error("it was written but can't be found");
     return { path, size: st.size, mtime: st.mtime };
   }
 
-  async remove(path: string): Promise<void> {
-    const f = this.app.vault.getAbstractFileByPath(path);
-    if (f instanceof TFile) {
-      // Into the vault's .trash folder (not synced), as a second safety net
-      // on top of git history.
-      await this.app.vault.trash(f, false);
-    } else if (await this.app.vault.adapter.exists(path)) {
-      await this.app.vault.adapter.remove(path);
+  /** Overwrites a file if it still holds `expect`. */
+  private async replace(path: string, file: TFile | null, data: ArrayBuffer, expect: ArrayBuffer | "unchecked"): Promise<boolean> {
+    const { vault } = this.app;
+    const before = expect === "unchecked" ? null : asText(expect);
+    const after = asText(data);
+    if (before !== null && after !== null) {
+      // process() reads, compares and writes as one step in Obsidian's file
+      // queue, so a save by an open editor can't get in between.
+      let same = false;
+      const swap = (now: string) => {
+        same = noBom(now) === noBom(before);
+        return same ? after : now;
+      };
+      if (file) await vault.process(file, swap);
+      else await vault.adapter.process(path, swap);
+      return same;
     }
+    if (expect !== "unchecked") {
+      const now = new Uint8Array(await this.read(path));
+      const want = new Uint8Array(expect);
+      if (now.length !== want.length || now.some((x, i) => x !== want[i])) return false;
+    }
+    if (file) await vault.modifyBinary(file, data);
+    else await vault.adapter.writeBinary(path, data);
+    return true;
+  }
+
+  async remove(path: string): Promise<void> {
+    // Into the vault's .trash folder (not synced), as a second safety net
+    // on top of git history.
+    const f = this.app.vault.getAbstractFileByPath(path);
+    if (f instanceof TFile) await this.app.vault.trash(f, false);
+    else if (await this.app.vault.adapter.exists(path)) await this.app.vault.adapter.trashLocal(path);
     await this.removeEmptyParents(path);
   }
 
@@ -116,6 +141,18 @@ export class ObsidianFs implements VaultFs {
     return { path, size: st.size, mtime: st.mtime };
   }
 }
+
+/** The text in `data`, or null if it isn't text that survives being read and
+ *  written as such. */
+function asText(data: ArrayBuffer): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  } catch {
+    return null;
+  }
+}
+
+const noBom = (s: string) => s.replace(/^\uFEFF/, "");
 
 /** Sync state lives beside the plugin, outside what gets synced. */
 export class PluginStateStore implements StateStore {

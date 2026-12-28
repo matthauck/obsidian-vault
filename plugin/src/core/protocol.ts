@@ -54,7 +54,8 @@ export type Status =
   | "marked"
   | "conflict"
   | "conflict_copy"
-  | "moved";
+  | "moved"
+  | "blocked";
 
 export interface PushResult {
   path: string;
@@ -64,6 +65,8 @@ export interface PushResult {
   accepted: boolean;
   /** Blob id of what this device sent for the path. */
   sent?: string;
+  /** Why a "blocked" file wasn't stored. */
+  reason?: string;
 }
 
 export interface PushResponse {

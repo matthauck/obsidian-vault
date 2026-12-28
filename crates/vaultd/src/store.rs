@@ -157,6 +157,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     std::io::Write::write_all(&mut tmp, bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
+    sync_dir(dir)
+}
+
+/// Makes a rename or a new file in `dir` survive a power cut.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 

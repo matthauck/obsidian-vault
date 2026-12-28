@@ -950,7 +950,7 @@ async fn appends_on_two_devices_merge() {
 #[test]
 fn append_merge_rules() {
     use vaultd::vault::append_merge;
-    assert_eq!(append_merge(b"a", b"a\nb", b"a\nc").unwrap(), b"a\nb\n\nc");
+    assert_eq!(append_merge(b"a", b"a\nb", b"a\nc").unwrap(), b"a\nb\nc");
     assert!(append_merge(b"", b"x\n", b"y\n").is_none());
     assert_eq!(
         append_merge(b"a\n", b"a\nb", b"a\nc\n").unwrap(),
@@ -965,6 +965,159 @@ fn append_merge_rules() {
         append_merge(b"a\n", b"a\nb\nc\n", b"a\nb\n").unwrap(),
         b"a\nb\nc\n"
     );
+    // Lines that both added first are kept once.
+    assert_eq!(
+        append_merge(b"a\n", b"a\nb\nc\n", b"a\nb\nd\n").unwrap(),
+        b"a\nb\nc\nd\n"
+    );
+    assert_eq!(
+        append_merge(b"a\n", b"a\nbc\n", b"a\nbd\n").unwrap(),
+        b"a\nbc\nbd\n"
+    );
     assert!(append_merge(b"a\n", b"x\n", b"a\nc\n").is_none());
     assert!(append_merge(b"a\n", b"a\n", b"a\nc\n").is_none());
+}
+
+#[tokio::test]
+async fn names_that_differ_only_in_case_are_one_file() {
+    let f = fixture();
+    let up = |t: &str| json!([{"op": "upsert", "path": "Trips/a.md", "base": null, "sha256": sha(t.as_bytes()), "size": t.len()}]);
+    f.upload(&f.phone, b"phone\n").await;
+    f.push(&f.phone, up("phone\n")).await;
+    // The Mac made the same note in a folder spelled differently.
+    let h = f.upload(&f.mac, b"mac\n").await;
+    let (s, v) = f
+        .push(
+            &f.mac,
+            json!([{"op": "upsert", "path": "trips/A.md", "base": null, "sha256": h, "size": 4}]),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let r = result(&v, "trips/A.md");
+    assert_eq!(r["status"], "moved");
+    assert_eq!(r["accepted"], false);
+    assert!(r["sent"].is_string());
+    assert_eq!(f.paths(), ["Trips/a.md"]);
+    let oid = f.blob("Trips/a.md");
+    let text = String::from_utf8(f.vault.read_blob(&oid).unwrap().unwrap()).unwrap();
+    assert!(text.contains("phone\n") && text.contains("mac\n"), "{text}");
+
+    // A rename that only changes case is still a rename.
+    let base = result(&v, "Trips/a.md")["blob"].clone();
+    let h = f.upload(&f.mac, text.as_bytes()).await;
+    let (_, v) = f
+        .push(&f.mac, json!([{"op": "rename", "from": "Trips/a.md", "path": "trips/a.md", "base": base, "sha256": h, "size": text.len()}]))
+        .await;
+    assert_eq!(result(&v, "trips/a.md")["accepted"], true);
+    assert_eq!(f.paths(), ["trips/a.md"]);
+
+    // A file where another spelling of the name is a folder.
+    let h = f.upload(&f.mac, b"x").await;
+    let (_, v) = f
+        .push(
+            &f.mac,
+            json!([{"op": "upsert", "path": "TRIPS", "base": null, "sha256": h, "size": 1}]),
+        )
+        .await;
+    assert_eq!(result(&v, "TRIPS")["status"], "blocked");
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_stored_does_not_hold_up_the_rest() {
+    let f = fixture();
+    let h = f.upload(&f.mac, b"x\n").await;
+    let up = |p: &str| json!({"op": "upsert", "path": p, "base": null, "sha256": h, "size": 2});
+    f.push(&f.mac, json!([up("plan")])).await;
+    f.upload(&f.phone, b"x\n").await;
+    let (s, v) = f
+        .push(&f.phone, json!([up("plan/a.md"), up("good.md")]))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let r = result(&v, "plan/a.md");
+    assert_eq!(r["status"], "blocked");
+    assert!(r["reason"].as_str().unwrap().contains("folder"));
+    assert_eq!(f.paths(), ["good.md", "plan"]);
+    f.upload(&f.phone, b"x\n").await;
+    let (_, v) = f.push(&f.phone, json!([up("good.md/b.md")])).await;
+    assert_eq!(result(&v, "good.md/b.md")["status"], "blocked");
+}
+
+#[tokio::test]
+async fn a_file_too_big_for_the_mirror_is_refused() {
+    let f = fixture();
+    // (Refused by its size alone, so the content needn't be real.)
+    let (h, size) = (sha(b"big"), 96u64 << 20);
+    let file = std::fs::File::create(f.vault.layout.upload(&h)).unwrap();
+    file.set_len(size).unwrap();
+    let (s, v) = f
+        .push(
+            &f.mac,
+            json!([{"op": "upsert", "path": "dump.csv", "base": null, "sha256": h, "size": size}]),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let r = result(&v, "dump.csv");
+    assert_eq!(r["status"], "blocked");
+    assert!(r["reason"].as_str().unwrap().contains("95 MB"));
+    assert!(f.paths().is_empty());
+}
+
+#[tokio::test]
+async fn sending_an_attachment_again_repairs_a_damaged_copy() {
+    let f = fixture();
+    let h = f.upload(&f.mac, b"\x00picture").await;
+    let put = |p: &str| json!([{"op": "upsert", "path": p, "base": null, "sha256": h, "size": 8}]);
+    f.push(&f.mac, put("a.png")).await;
+    let obj = f.vault.lfs_object(&h).unwrap();
+    std::fs::remove_file(&obj).unwrap();
+    std::fs::write(&obj, b"rot").unwrap();
+    assert!(!f.vault.check().unwrap().is_empty());
+    f.upload(&f.mac, b"\x00picture").await;
+    f.push(&f.mac, put("b.png")).await;
+    assert_eq!(std::fs::read(&obj).unwrap(), b"\x00picture");
+    assert!(f.vault.check().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_follows_a_rename_between_note_and_attachment_names() {
+    let f = fixture();
+    let v1 = f.upload(&f.mac, b"one\n").await;
+    let (_, v) = f
+        .push(
+            &f.mac,
+            json!([{"op": "upsert", "path": "a.txt", "base": null, "sha256": v1, "size": 4}]),
+        )
+        .await;
+    let base = result(&v, "a.txt")["blob"].clone();
+    let v2 = f.upload(&f.mac, b"two\n").await;
+    f.push(
+        &f.mac,
+        json!([{"op": "upsert", "path": "a.txt", "base": base, "sha256": v2, "size": 4}]),
+    )
+    .await;
+    // Renamed on the phone, which hasn't seen the edit: the server's text
+    // has to become an attachment.
+    f.upload(&f.phone, b"one\n").await;
+    let (s, v) = f.push(&f.phone, json!([{"op": "rename", "from": "a.txt", "path": "a.pdf", "base": base, "sha256": v1, "size": 4}])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(f.paths().contains(&"a.pdf".to_string()));
+    assert!(f.vault.check().unwrap().is_empty());
+    for p in f.paths() {
+        let tree = f.vault.tree().unwrap();
+        let r = f.vault.lfs_ref(&p, &tree[&p].oid).unwrap();
+        let r = r.unwrap_or_else(|| panic!("{p} is not a pointer"));
+        assert!(f.vault.lfs_object(&r.oid).is_some());
+    }
+}
+
+#[test]
+fn locks_left_by_a_crash_are_cleared() {
+    let f = fixture();
+    let repo = f.vault.layout.repo();
+    for l in ["refs/heads/main.lock", "packed-refs.lock"] {
+        std::fs::write(repo.join(l), b"").unwrap();
+    }
+    assert_eq!(f.vault.git.clear_stale_locks().unwrap(), 2);
+    assert!(!repo.join("refs/heads/main.lock").exists());
+    assert!(repo.join("HEAD").exists());
 }

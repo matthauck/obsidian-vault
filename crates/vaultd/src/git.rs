@@ -52,6 +52,9 @@ impl Git {
 
     pub fn cmd(&self) -> Command {
         let mut c = Command::new("git");
+        // A device is told its note is safe once a push returns, so everything
+        // is flushed to disk; by default git leaves loose objects to luck.
+        c.args(["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync"]);
         c.arg("--git-dir").arg(&self.dir);
         c.env("GIT_TERMINAL_PROMPT", "0");
         c.env("LC_ALL", "C");
@@ -240,7 +243,8 @@ impl Git {
         self.ok(c, None)
     }
 
-    /// Contents of many blobs with one git process.
+    /// Contents of many blobs with one git process; empty for one that can't
+    /// be read (`git fsck` reports those).
     pub fn cat_blobs(&self, oids: &[&str]) -> Result<Vec<Vec<u8>>> {
         if oids.is_empty() {
             return Ok(vec![]);
@@ -258,6 +262,11 @@ impl Git {
                 .position(|b| *b == b'\n')
                 .ok_or_else(|| anyhow!("cat-file --batch ended early at {oid}"))?;
             let head = std::str::from_utf8(&rest[..nl])?;
+            if head.ends_with(" missing") {
+                blobs.push(Vec::new());
+                rest = &rest[nl + 1..];
+                continue;
+            }
             let size: usize = head
                 .rsplit(' ')
                 .next()
@@ -270,6 +279,30 @@ impl Git {
             rest = rest.get(nl + 2 + size..).unwrap_or(&[]);
         }
         Ok(blobs)
+    }
+
+    /// Removes lock files left by a git process that was killed; they would
+    /// make every later push fail. Only call this when no git can be running.
+    pub fn clear_stale_locks(&self) -> Result<usize> {
+        fn walk(dir: &Path, n: &mut usize) -> Result<()> {
+            for e in std::fs::read_dir(dir)? {
+                let e = e?;
+                let p = e.path();
+                if e.file_type()?.is_dir() {
+                    // (Nothing in lfs/ or the object folders is locked.)
+                    if !p.ends_with("lfs") && !p.ends_with("objects") {
+                        walk(&p, n)?;
+                    }
+                } else if p.extension().is_some_and(|x| x == "lock") {
+                    std::fs::remove_file(&p)?;
+                    *n += 1;
+                }
+            }
+            Ok(())
+        }
+        let mut n = 0;
+        walk(&self.dir, &mut n)?;
+        Ok(n)
     }
 
     /// Packs loose objects once there are many. Never drops anything: the
@@ -295,7 +328,8 @@ impl Git {
         Ok(self.run(c, None)?.status.success())
     }
 
-    /// Sizes of many blobs at once.
+    /// Sizes of many blobs at once. A blob that can't be read counts as 0, so
+    /// that one damaged file doesn't take the whole listing down.
     pub fn blob_sizes(&self, oids: &[&str]) -> Result<Vec<u64>> {
         if oids.is_empty() {
             return Ok(vec![]);
@@ -306,6 +340,9 @@ impl Git {
         let out = String::from_utf8(self.ok(c, Some(input.as_bytes()))?)?;
         out.lines()
             .map(|l| {
+                if l.ends_with(" missing") {
+                    return Ok(0);
+                }
                 l.trim()
                     .parse::<u64>()
                     .with_context(|| format!("blob size {l:?}"))

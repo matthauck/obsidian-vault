@@ -43,6 +43,10 @@ pub struct WriteLock(#[allow(dead_code)] File);
 
 const NEW_FILE_MODE: &str = "100644";
 
+/// Largest file kept in git itself. GitHub refuses files over 100 MB, which
+/// would break the mirror for good; attachments (in LFS) may be larger.
+const MAX_GIT_FILE: u64 = 95 * 1024 * 1024;
+
 /// A device's content after it has been stored in git or LFS.
 struct Ingested {
     oid: String,
@@ -385,13 +389,7 @@ impl Vault {
                 oid: sha.to_string(),
                 size,
             };
-            let dest = self.layout.lfs_object(sha);
-            if !dest.exists() {
-                std::fs::create_dir_all(dest.parent().unwrap()).context("lfs dir")?;
-                let tmp = dest.with_extension("tmp");
-                std::fs::copy(&upload, &tmp).context("copy to lfs")?;
-                std::fs::rename(&tmp, &dest).context("rename into lfs")?;
-            }
+            self.store_lfs(&upload, &r)?;
             let oid = self.git.hash_bytes(store::lfs_pointer(&r).as_bytes())?;
             return Ok(Ingested {
                 oid,
@@ -409,6 +407,92 @@ impl Vault {
         })
     }
 
+    /// Copies a file into LFS storage, on disk for good before returning
+    /// (the upload is deleted afterwards). Replaces a damaged object.
+    fn store_lfs(&self, src: &std::path::Path, r: &LfsRef) -> Result<()> {
+        let dest = self.layout.lfs_object(&r.oid);
+        if dest.exists() && store::sha256_file(&dest)? == (r.oid.clone(), r.size) {
+            return Ok(());
+        }
+        let dir = dest.parent().context("lfs dir")?;
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::copy(&mut File::open(src)?, &mut tmp).context("copy to lfs")?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&dest).context("rename into lfs")?;
+        // The object's folder and the two above it may be new.
+        for d in dir.ancestors().take(3) {
+            store::sync_dir(d)?;
+        }
+        Ok(())
+    }
+
+    /// The blob for `from`'s content at `to`: when only one of the two is an
+    /// LFS path, the pointer and the real bytes have to be exchanged. None
+    /// if the content is gone.
+    fn recast(&self, from: &str, to: &str, oid: &str) -> Result<Option<String>> {
+        if self.lfs.is_lfs(from) == self.lfs.is_lfs(to) || !self.git.blob_exists(oid)? {
+            return Ok(Some(oid.to_string()));
+        }
+        if let Some(r) = self.lfs_ref(from, oid)? {
+            return match self.lfs_object(&r.oid) {
+                Some(p) => Ok(Some(self.git.hash_file(&p)?)),
+                None => Ok(None),
+            };
+        }
+        let bytes = self.content_of(oid)?;
+        let r = LfsRef {
+            oid: store::sha256_hex(&bytes),
+            size: bytes.len() as u64,
+        };
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(&mut tmp, &bytes)?;
+        self.store_lfs(tmp.path(), &r)?;
+        Ok(Some(
+            self.git.hash_bytes(store::lfs_pointer(&r).as_bytes())?,
+        ))
+    }
+
+    /// Why a file can't be stored at `path`, if it can't. `from`: the path it
+    /// is being renamed from.
+    fn blocked(
+        &self,
+        work: &Work,
+        path: &str,
+        from: Option<&str>,
+        sha: &str,
+    ) -> Result<Option<String>> {
+        let folded = paths::fold(path);
+        let mut parent = folded.as_str();
+        while let Some((dir, _)) = parent.rsplit_once('/') {
+            if work.names.get(dir).is_some_and(|n| other(n, from)) {
+                return Ok(Some(format!(
+                    "there is a file named {dir:?} where this needs a folder; rename one of them"
+                )));
+            }
+            parent = dir;
+        }
+        let inside = format!("{folded}/");
+        if work
+            .names
+            .range(inside.clone()..)
+            .take_while(|(p, _)| p.starts_with(&inside))
+            .any(|(_, n)| other(n, from))
+        {
+            return Ok(Some(
+                "there is a folder with the same name; rename one of them".into(),
+            ));
+        }
+        let size = std::fs::metadata(self.layout.upload(sha)).map(|m| m.len());
+        if !self.lfs.is_lfs(path) && size.is_ok_and(|n| n > MAX_GIT_FILE) {
+            return Ok(Some(format!(
+                "it is over {} MB and not a known attachment type; zip it to sync it",
+                MAX_GIT_FILE >> 20
+            )));
+        }
+        Ok(None)
+    }
+
     fn content_of(&self, oid: &str) -> Result<Vec<u8>> {
         self.git.cat_blob(oid)
     }
@@ -423,11 +507,7 @@ impl Vault {
         self.validate(req)?;
         let head = self.head()?;
         let before = self.tree()?;
-        let mut work = Work {
-            tree: before.clone(),
-            results: vec![],
-            log: vec![],
-        };
+        let mut work = Work::new(before.clone());
         let mut deletes = 0usize;
         let mut truncated = Vec::new();
         let stamp = chrono::Local::now().format("%Y-%m-%d %H%M").to_string();
@@ -437,10 +517,16 @@ impl Vault {
                 PushChange::Upsert {
                     path, base, sha256, ..
                 } => {
+                    let asked = path;
+                    let path = &work.same_file(asked, None);
+                    if let Some(why) = self.blocked(&work, path, None, sha256)? {
+                        work.block(asked, why);
+                        continue;
+                    }
                     let ing = self.ingest(path, sha256)?;
                     let (was, sent) = (work.oid(path), ing.oid.clone());
                     self.resolve_upsert(&mut work, device, &stamp, path, base.as_deref(), ing)?;
-                    work.mark_sent(path, sent);
+                    work.finish(asked, path, sent);
                     if self.emptied(path, was.as_deref(), &work)? {
                         truncated.push(path.clone());
                     }
@@ -453,7 +539,7 @@ impl Vault {
                         }
                         DeletePlan::Remove => {
                             deletes += 1;
-                            work.tree.remove(path);
+                            work.remove(path);
                             work.log.push(format!("D {path}"));
                             work.result(path, Status::Applied, None, None, true);
                         }
@@ -472,6 +558,12 @@ impl Vault {
                     sha256,
                     ..
                 } => {
+                    let asked = path;
+                    let path = &work.same_file(asked, Some(from));
+                    if let Some(why) = self.blocked(&work, path, Some(from), sha256)? {
+                        work.block(asked, why);
+                        continue;
+                    }
                     let ing = self.ingest(path, sha256)?;
                     let sent = ing.oid.clone();
                     let cur_from = work.oid(from);
@@ -481,14 +573,23 @@ impl Vault {
                             to_cur_is_from,
                             base_for_to,
                         } => {
-                            let from_entry = work.tree.remove(from);
+                            let from_entry = work.remove(from);
                             work.log.push(format!("R {from} -> {path}"));
                             work.result(from, Status::Applied, None, None, true);
+                            let mut base_for_to = base_for_to;
                             if to_cur_is_from {
                                 // The old path was edited elsewhere: carry that
                                 // version to the new path, then merge.
-                                work.tree
-                                    .insert(path.clone(), from_entry.expect("cur_from is some"));
+                                let mut entry = from_entry.expect("cur_from is some");
+                                entry.oid =
+                                    self.recast(from, path, &entry.oid)?.ok_or_else(|| {
+                                        anyhow!("the attachment behind {from} is missing")
+                                    })?;
+                                work.insert(path, entry);
+                                base_for_to = match base_for_to {
+                                    Some(b) => self.recast(from, path, &b)?,
+                                    None => None,
+                                };
                             }
                             self.resolve_upsert(
                                 &mut work,
@@ -507,7 +608,7 @@ impl Vault {
                             self.resolve_upsert(&mut work, device, &stamp, path, None, ing)?;
                         }
                     }
-                    work.mark_sent(path, sent);
+                    work.finish(asked, path, sent);
                     if self.emptied(path, cur_from.as_deref(), &work)? {
                         truncated.push(path.clone());
                     }
@@ -698,7 +799,9 @@ impl Vault {
         cur: String,
         ing: Ingested,
     ) -> Result<()> {
-        let cp = conflict_path(path, device, stamp, |p| work.tree.contains_key(p));
+        let cp = conflict_path(path, device, stamp, |p| {
+            work.names.contains_key(&paths::fold(p))
+        });
         work.set(&cp, &ing.oid);
         work.log.push(format!("C {path} -> {cp}"));
         let cur_lfs = self.lfs_ref(path, &cur)?;
@@ -967,13 +1070,77 @@ impl Vault {
     }
 }
 
+/// Whether any of `names` is not `from`.
+fn other(names: &BTreeSet<String>, from: Option<&str>) -> bool {
+    names.iter().any(|n| Some(n.as_str()) != from)
+}
+
 struct Work {
     tree: Tree,
+    /// Folded path (see [`paths::fold`]) -> the paths in `tree`.
+    names: BTreeMap<String, BTreeSet<String>>,
     results: Vec<PushResult>,
     log: Vec<String>,
 }
 
 impl Work {
+    fn new(tree: Tree) -> Self {
+        let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for p in tree.keys() {
+            names.entry(paths::fold(p)).or_default().insert(p.clone());
+        }
+        Work {
+            tree,
+            names,
+            results: vec![],
+            log: vec![],
+        }
+    }
+
+    fn insert(&mut self, path: &str, entry: Entry) {
+        self.names
+            .entry(paths::fold(path))
+            .or_default()
+            .insert(path.to_string());
+        self.tree.insert(path.to_string(), entry);
+    }
+
+    fn remove(&mut self, path: &str) -> Option<Entry> {
+        let key = paths::fold(path);
+        if let Some(n) = self.names.get_mut(&key) {
+            n.remove(path);
+            if n.is_empty() {
+                self.names.remove(&key);
+            }
+        }
+        self.tree.remove(path)
+    }
+
+    /// The path under which the vault already holds this file. Phones and
+    /// Macs can't keep `Trips/a.md` and `trips/a.md` apart, so two devices
+    /// that each made one made the same file. `from`: the path it is being
+    /// renamed from, which may well differ only in case.
+    fn same_file(&self, path: &str, from: Option<&str>) -> String {
+        if self.tree.contains_key(path) {
+            return path.to_string();
+        }
+        self.names
+            .get(&paths::fold(path))
+            .and_then(|n| n.iter().find(|n| Some(n.as_str()) != from))
+            .cloned()
+            .unwrap_or_else(|| path.to_string())
+    }
+
+    /// Records what the device sent for `asked`, which was stored at `path`.
+    fn finish(&mut self, asked: &str, path: &str, oid: String) {
+        if asked != path {
+            self.log
+                .push(format!("F {asked} -> {path} (same name but for case)"));
+            self.result(asked, Status::Moved, None, None, false);
+        }
+        self.mark_sent(asked, oid);
+    }
+
     fn oid(&self, path: &str) -> Option<String> {
         self.tree.get(path).map(|e| e.oid.clone())
     }
@@ -984,8 +1151,8 @@ impl Work {
             .get(path)
             .map(|e| e.mode.clone())
             .unwrap_or_else(|| NEW_FILE_MODE.into());
-        self.tree.insert(
-            path.to_string(),
+        self.insert(
+            path,
             Entry {
                 mode,
                 oid: oid.to_string(),
@@ -1003,6 +1170,12 @@ impl Work {
     ) {
         // A later step can change the same path (a rename's old path, a
         // conflict copy): keep only the last word on each path.
+        // (What the device sent for it stays true.)
+        let sent = self
+            .results
+            .iter()
+            .find(|r| r.path == path)
+            .and_then(|r| r.sent.clone());
         self.results.retain(|r| r.path != path);
         self.results.push(PushResult {
             path: path.to_string(),
@@ -1010,8 +1183,16 @@ impl Work {
             blob,
             lfs,
             accepted,
-            sent: None,
+            sent,
+            reason: None,
         });
+    }
+
+    fn block(&mut self, path: &str, why: String) {
+        self.result(path, Status::Blocked, None, None, false);
+        if let Some(r) = self.results.last_mut() {
+            r.reason = Some(why);
+        }
     }
 
     /// Records what the device sent for `path` (see [`PushResult::sent`]).
@@ -1048,7 +1229,15 @@ pub fn append_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> 
     if !out.ends_with(b"\n") {
         out.push(b'\n');
     }
-    let tail = &theirs[base.len()..];
+    // Lines both added first are kept once, as git does. A device killed
+    // right after writing a download still names the version before it as its
+    // base, so what it downloaded looks like its own addition.
+    let same = ours.iter().zip(theirs).take_while(|(a, b)| a == b).count();
+    let lines = ours[..same]
+        .iter()
+        .rposition(|&c| c == b'\n')
+        .map_or(0, |i| i + 1);
+    let tail = &theirs[lines.max(base.len())..];
     out.extend_from_slice(tail);
     Some(out)
 }

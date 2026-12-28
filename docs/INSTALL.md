@@ -84,21 +84,36 @@ remove <name>` revokes one.
 
 ## 5. A verified backup of today's vault (on the Mac)
 
-1. In Finder, make sure every file in the iCloud vault is downloaded (turn
-   off Optimize Mac Storage, or right-click the vault folder > Download
-   Now). Then check nothing is still in the cloud:
+iCloud can hold edits that haven't reached this Mac yet, and files that are
+only names here. Copying then gives an incomplete backup without any error,
+so check first.
+
+1. On the iPhone, open Obsidian and wait until iCloud has sent everything.
+   Make a small edit in some note and see it arrive on the Mac. Then close
+   Obsidian on both.
+2. In Finder, right-click the vault folder > Download Now (or turn off
+   Optimize Mac Storage), and check that nothing is still in the cloud:
    ```bash
    VAULT="$HOME/Library/Mobile Documents/iCloud~md~obsidian/Documents/Notes"
-   find "$VAULT" -name '*.icloud' | wc -l      # must be 0
+   find "$VAULT" -name '*.icloud'         # must print nothing
+   find "$VAULT" -flags +dataless         # must print nothing
+   find "$VAULT" -type l                  # symbolic links: see below
    ```
-2. Copy it out of iCloud with a manifest, and keep this untouched until the
-   migration is done:
+   Symbolic links are never synced. Replace each with the real file or folder,
+   or decide to leave it out.
+3. Copy it out of iCloud, then compare the copy with the original, file by
+   file. Both commands have to succeed:
    ```bash
    B="$HOME/vault-backup-$(date +%F)"
-   rsync -a "$VAULT/" "$B/Notes/"
-   (cd "$B/Notes" && find . -type f -print0 | sort -z | xargs -0 shasum -a 256) > "$B/manifest.txt"
-   tar -C "$B" -czf "$B.tar.gz" Notes manifest.txt
+   mkdir -p "$B" && rsync -a "$VAULT/" "$B/Notes/" && echo COPIED
+   scripts/check-copy.sh "$VAULT" "$B/Notes"      # must end with SAME
    ```
+   If `COPIED` or `SAME` is missing, stop: the backup is not complete.
+4. Pack it, and keep both untouched until long after the migration:
+   ```bash
+   tar -C "$B" -czf "$B.tar.gz" Notes && tar -tzf "$B.tar.gz" | wc -l
+   ```
+   Put the tarball on a second disk as well.
 
 ## 6. Test on the Mac
 
@@ -108,6 +123,9 @@ remove <name>` revokes one.
    docker exec vaultd-test vaultctl import /import/Notes --device import
    docker exec vaultd-test vaultctl verify /import/Notes
    ```
+   `import` must end without an error, and lists anything it can't store.
+   Names are stored the way Obsidian shows them, so it may say that a
+   screenshot's name was changed; that is fine.
    `verify` must say every file matches (workspace files, `.trash` and
    the like are skipped on purpose, and so are other plugins' settings,
    which often hold tokens; add `--plugin-settings` to both commands to
@@ -126,12 +144,13 @@ remove <name>` revokes one.
    (`https://vault-test.example.com`), paste the `laptop` token and press
    Check. The status bar shows "⟳ Syncing", then "✓ Synced", and the vault
    fills in.
-5. Compare with the manifest (settings-folder files differ by design, so
-   only notes and attachments are compared):
+5. Compare with the backup (settings-folder files differ by design, so
+   only notes and attachments are compared). It must end with `SAME`:
    ```bash
-   (cd ~/Notes-test && find . -type f ! -path './.obsidian/*' -print0 | sort -z | xargs -0 shasum -a 256) > /tmp/test.txt
-   grep -v '\./\.obsidian/' "$B/manifest.txt" | grep -v '/.trash/\|\.DS_Store' | diff - /tmp/test.txt && echo SAME
+   scripts/check-copy.sh --notes "$B/Notes" ~/Notes-test
    ```
+   Your other plugins have to be turned on by hand on each device; which
+   ones are on is not synced.
 6. Use it alongside the real vault for a week. Edit, rename, add images.
    Each sync is a commit authored "laptop":
    `docker exec vaultd-test git --git-dir /data/repo.git log --stat -5`.
@@ -157,8 +176,12 @@ remove <name>` revokes one.
    - rename a folder on one device while editing a note inside it on the
      other;
    - add a 50 MB PDF from the phone;
-   - delete 30 files at once on purpose: the phone should show "⛔ Sync
-     stopped" and `vaultctl quarantine list` should show the push. Try
+   - tap the sync button in Obsidian's side ribbon: it syncs and says how it
+     went (phones have no status bar; "Show sync status" in the command
+     palette does the same). Turn off Wi-Fi and the VPN and tap it again: it
+     has to say that it can't reach the server;
+   - delete 30 files at once on purpose: the phone should say that sync
+     stopped, and `vaultctl quarantine list` should show the push. Try
      `vaultctl quarantine reject <id>` and watch the files come back.
 
 ## 8. The GitHub mirror (optional, recommended)
@@ -189,7 +212,7 @@ remove <name>` revokes one.
    and verify, as in step 6.1.
 3. Add the devices again on the real instance (`vaultctl device add`).
 4. Mac: create `~/Notes` as a new empty vault, install the plugin, point it
-   at the real server, let it fill in, compare with the manifest (step 6.5).
+   at the real server, let it fill in, compare with the backup (step 6.5).
    Remove the iCloud vault from Obsidian's vault list. Its files stay.
 5. iPhone: the same with a new On My iPhone vault. Spot-check notes and
    images, then remove the iCloud vault from Obsidian's list.

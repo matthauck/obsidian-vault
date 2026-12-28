@@ -26,7 +26,7 @@ export function ignoreCase(fs: MemFs) {
   fs.stat = (p) => stat.call(fs, real(p));
   fs.read = (p) => read.call(fs, real(p));
   fs.remove = (p) => remove.call(fs, real(p));
-  fs.write = (p, d) => write.call(fs, real(p), d);
+  fs.write = (p, d, e) => write.call(fs, real(p), d, e);
 }
 
 /** An in-memory vault. mtime is a counter so every write changes it. */
@@ -35,6 +35,7 @@ export class MemFs implements VaultFs {
   private clock = 1000;
   /** Throw on the nth write from now (to simulate being killed mid-sync). */
   failAfterWrites: number | null = null;
+  onKill: (() => void) | null = null;
   /** Called before each engine write; tests use it to edit "concurrently". */
   beforeWrite: ((path: string) => void) | null = null;
 
@@ -46,12 +47,17 @@ export class MemFs implements VaultFs {
     if (!f) throw new Error(`no such file ${path}`);
     return f.data.slice().buffer as ArrayBuffer;
   }
-  async write(path: string, data: ArrayBuffer): Promise<FileStat> {
+  async write(path: string, data: ArrayBuffer, expect: ArrayBuffer | null | "unchecked"): Promise<FileStat | null> {
     if (this.failAfterWrites !== null) {
-      if (this.failAfterWrites === 0) throw new Error("simulated crash");
+      if (this.failAfterWrites === 0) {
+        this.onKill?.();
+        throw new Error("killed");
+      }
       this.failAfterWrites--;
     }
     this.beforeWrite?.(path);
+    const now = this.files.get(path);
+    if (expect === null ? now : expect !== "unchecked" && !(now && Buffer.from(now.data).equals(Buffer.from(expect)))) return null;
     this.files.set(path, { data: new Uint8Array(data.slice(0)), mtime: ++this.clock });
     return { path, size: data.byteLength, mtime: this.clock };
   }
@@ -88,10 +94,13 @@ export class MemFs implements VaultFs {
 
 export class MemStore implements StateStore {
   state: SyncState | null = null;
+  /** The app is dead: nothing can be saved any more. */
+  dead = false;
   async load() {
     return this.state ? structuredClone(this.state) : null;
   }
   async save(s: SyncState) {
+    if (this.dead) throw new Error("killed");
     this.state = structuredClone(s);
   }
 }
@@ -192,6 +201,15 @@ export class FlakyTransport implements Transport {
   pushResult = (id: string) => this.run("pushResult", () => this.inner.pushResult(id));
 }
 
+/** From now on, nothing the engine does has any effect, as when the app is
+ *  killed. `connect` starts it again. */
+export function die(d: { store: MemStore; net: FlakyTransport }) {
+  d.store.dead = true;
+  d.net.fault = () => {
+    throw new OfflineError("killed");
+  };
+}
+
 export class Device {
   fs = new MemFs();
   store = new MemStore();
@@ -213,6 +231,9 @@ export class Device {
   connect(server: Server, opts = this.opts) {
     this.opts = opts;
     this.net = new FlakyTransport(new HttpTransport(server.url, this.token, fetchClient()));
+    this.store.dead = false;
+    this.fs.failAfterWrites = null;
+    this.fs.onKill = () => die(this);
     this.engine = new SyncEngine(this.fs, this.net, this.store, {
       isIgnored: makeIgnore(".obsidian"),
       log: (m) => this.log.push(m),

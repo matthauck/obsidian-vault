@@ -2,7 +2,7 @@
 
 /// Keep device names safe for file names.
 pub fn sanitize_device(device: &str) -> String {
-    let s: String = device
+    let s: String = crate::paths::canonical(device)
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
@@ -38,15 +38,24 @@ pub fn conflict_path(
     };
     let device = sanitize_device(device);
     let build = |n: usize| {
+        // Shorten the name so that the whole fits what a disk allows.
+        let fit = |stem: &str, rest: usize| {
+            let mut end = stem.len().min(crate::paths::MAX_NAME.saturating_sub(rest));
+            while !stem.is_char_boundary(end) {
+                end -= 1;
+            }
+            stem[..end].trim_end().to_string()
+        };
         let suffix = if n == 1 {
             String::new()
         } else {
             format!(" {n}")
         };
-        let file = match ext {
-            Some(e) => format!("{stem} (conflict {device} {stamp}{suffix}).{e}"),
-            None => format!("{stem} (conflict {device} {stamp}{suffix})"),
-        };
+        let mut tail = format!(" (conflict {device} {stamp}{suffix})");
+        if let Some(e) = ext {
+            tail = format!("{tail}.{e}");
+        }
+        let file = format!("{}{tail}", fit(stem, tail.len()));
         match dir {
             Some(d) => format!("{d}/{file}"),
             None => file,
@@ -82,6 +91,11 @@ mod tests {
             conflict_path(".hidden", "d", "t", none),
             ".hidden (conflict d t)"
         );
+        for stem in ["x".repeat(250), "é".repeat(125)] {
+            let c = conflict_path(&format!("d/{stem}.png"), "iPhone", "2026-12-23 1410", none);
+            assert!(crate::paths::validate(&c).is_ok(), "{c}");
+            assert!(c.ends_with(" (conflict iPhone 2026-12-23 1410).png"));
+        }
         let taken = |p: &str| p == "a (conflict d t).md";
         assert_eq!(
             conflict_path("a.md", "d", "t", taken),

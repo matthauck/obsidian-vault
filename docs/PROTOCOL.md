@@ -24,32 +24,43 @@ token>`. Types are in `crates/vaultd-core/src/protocol.rs` (Rust) and
 
 ## One sync
 
-0. **Settle.** If the last push's outcome was never recorded (the connection
-   dropped, the app was closed), ask for it by the push's id and record it
-   as in step 4. Otherwise text that already arrived would look like a
-   second edit. This happens after the scan, before the pull.
+The device's state file holds `head` (the server commit it knows), `files`
+(what it last had in common with the server, per path) and `todo` (what the
+server has instead, for paths where that isn't here yet). At all times:
+
+> the server's tree at `head` = `todo[path]` if there is one, otherwise
+> `files[path]`, otherwise no file.
+
+`todo` is saved before any file is touched. So a file that can't be written
+now is not forgotten when `head` moves on, and one bad file never holds up
+the others.
+
 1. **Hello.** Stop if the protocol differs or the device is stopped. If the
    server id changed or the server asks for a reset, forget local state
    (nothing is deleted; identical files are adopted, different ones are sent
-   up and become conflicts).
+   up and merged or marked as conflicts).
 2. **Scan.** List local files, hashing only those whose size or mtime moved.
-3. **Pull.** For each remote change: skip it if the device already has that
-   blob or has its own edit or delete pending; otherwise download, check the
-   hash (git blob sha1, or sha256 for LFS), make sure the local file hasn't
-   changed since the scan, and write it. If a file has to be skipped, the
-   device's position doesn't advance, so the next sync tries it again. If
-   the server doesn't know the device's commit, it was restored from an
-   older backup: the device forgets its state, as in step 1, so newer files
-   are never undone.
-4. **Push.** Work out local upserts, deletes and renames (from Obsidian's
+   A file that is there but can't be read is left alone and reported: it is
+   neither an edit nor a delete.
+3. **Settle.** Cross off `todo` entries that were carried out just before the
+   app was closed. If the last push's outcome was never recorded (the
+   connection dropped), ask for it by the push's id. Otherwise text that
+   already arrived would look like a second edit.
+4. **Pull.** Add what changed since `head` to `todo`, move `head`, save, then
+   work through `todo`. A file with a local edit or delete waits for the
+   push. For the others: download, check the hash (git blob sha1, or sha256
+   for LFS), and write only if the local file still is what this device last
+   synced. For text this check and the write are one step in Obsidian's own
+   file queue, so an open editor can't save in between. If the server doesn't
+   know the device's commit, it was restored from an older backup: the device
+   forgets its state, as in step 1, so newer files are never undone.
+5. **Push.** Work out local upserts, deletes and renames (from Obsidian's
    rename events, or by identical content for folder moves). Upload bodies
    the server lacks, then push. The response says, per path, what is on the
-   server now and whether that is exactly what the device sent (`accepted`).
-   For anything not accepted, the device downloads the server's version,
-   again only if the local file hasn't changed since the scan. If it has,
-   what was sent (`sent`) becomes the base of the next edit.
-5. **Pull again** from the commit before the push, to pick up anything
-   another device pushed in between.
+   server now, whether that is exactly what the device sent (`accepted`), and
+   the id of what it sent (`sent`), which becomes the new common base.
+6. **Pull again**, from the commit before the push. This brings merged
+   versions, conflict copies and anything another device pushed in between.
 
 The plugin runs this on open, on returning to the app, 5 seconds after an
 edit, and every 60 seconds while Obsidian is open.
@@ -71,6 +82,9 @@ edit, and every 60 seconds while Obsidian is open.
 | Deleted here, edited elsewhere | The edit stays; the device downloads it again | `kept` |
 | Renamed here, edited elsewhere | The edit is merged into the file at its new name | `merged` |
 | Edited here, renamed (unchanged) elsewhere first | The edit is applied at the new name; old path is reported gone | `moved` |
+| New here, and the server has a file whose name differs only in case | Treated as that file, so merged or marked as above; the other spelling is reported gone | `moved` |
+| A file where the vault has a folder of that name, or the reverse | Not stored; reported on the device until one is renamed | `blocked` |
+| Not an attachment type, and over 95 MB | Not stored; reported (GitHub refuses files over 100 MB, which would break the mirror) | `blocked` |
 
 A marked conflict looks like this, with only the clashing lines inside
 the markers:
@@ -103,21 +117,35 @@ commit stays at `refs/rejected/<id>`) and tells the device to start over, so
 it gets its files back.
 
 Files over the server's size limit (`VAULTD_MAX_UPLOAD_MB`) and names it
-refuses (backslashes, line breaks) are left out and reported on the device;
-everything else still syncs.
+refuses (backslashes, line breaks, a part longer than 255 bytes) are left
+out and reported on the device; everything else still syncs.
 
 The plugin also refuses a full listing that would remove more than 20 local
 files, and never overwrites a file that changed since the scan.
+
+## Names
+
+- Names are stored the way Obsidian shows them: accents composed (NFC), and
+  the no-break spaces macOS puts in screenshot names as plain spaces. The
+  plugin and `vaultctl import` convert them; the server refuses others.
+- Phones and Macs can't keep `Trips/a.md` and `trips/a.md` apart, so to the
+  server they are one file. Renaming `note.md` to `Note.md` works. A folder
+  may keep a different spelling on one device; that is not a rename.
 
 ## Storage
 
 - Notes and settings are ordinary git blobs.
 - Attachments (png, jpg, jpeg, gif, webp, heic, heif, tif, tiff, bmp, pdf,
-  mp3, m4a, wav, ogg, flac, mp4, mov, webm, zip, gz, 7z; any case) are
+  mp3, m4a, wav, ogg, flac, mp4, mov, webm, zip, gz, 7z, aac, ai, aiff, avi,
+  avif, bz2, dmg, doc, docx, epub, ico, jxl, key, m4v, mkv, mobi, mpg,
+  numbers, odt, opus, otf, pages, ppt, pptx, psd, rar, sqlite, tar, tgz,
+  ttf, wma, woff, woff2, xls, xlsx, xz; any case) are
   stored as git-lfs pointers, with objects in `repo.git/lfs/objects`, where
   `git lfs push` finds them. `.gitattributes` in the repo is written by the
   server and never synced to devices, so a GitHub clone with git-lfs gets the
   real files.
+- Files, folders and git objects are flushed to disk before a push is
+  answered, so a power cut can't lose what a device was told is safe.
 - Commits are authored by the device name. The message lists every path
   (`A` added, `M` changed, `D` deleted, `R` renamed, `X` conflict
   markers, `C` conflict copy, `K` kept over a delete, `F` an edit that
@@ -129,15 +157,13 @@ Hidden files and folders except the settings folder; `workspace*.json` and
 `cache` in the settings folder; the plugin's own folder (it holds the
 device token and state); other plugins' `data.json`, which often holds
 tokens, unless "Sync other plugins' settings" is on (BRAT's never is);
-`.trash`; `.DS_Store`; iCloud placeholders; plus
+`community-plugins.json`, the list of plugins that are switched on (syncing it
+could switch Vault Sync itself off on another device, so turn plugins on per
+device); `.trash`; `.DS_Store`; iCloud placeholders; plus
 anything in the plugin's "Leave out" setting.
 
 ## Known limits
 
-- Paths are compared exactly. Two devices creating `Note.md` and `note.md`
-  would collide on a case-insensitive phone or Mac: the device keeps the one
-  it has and reports the other until one is renamed. Renaming `note.md` to
-  `Note.md` is fine.
 - The file listing is read in full on every sync (sizes and mtimes only;
   contents are hashed only when they change), which is fine for tens of
   thousands of files.

@@ -7,7 +7,10 @@ pub const SERVER_MANAGED: &[&str] = &[".gitattributes"];
 /// Extensions stored in git-lfs (compared case-insensitively).
 pub const DEFAULT_LFS_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "pdf", "mp3", "m4a",
-    "wav", "ogg", "flac", "mp4", "mov", "webm", "zip", "gz", "7z",
+    "wav", "ogg", "flac", "mp4", "mov", "webm", "zip", "gz", "7z", "aac", "ai", "aiff", "avi",
+    "avif", "bz2", "dmg", "doc", "docx", "epub", "ico", "jxl", "key", "m4v", "mkv", "mobi", "mpg",
+    "numbers", "odt", "opus", "otf", "pages", "ppt", "pptx", "psd", "rar", "sqlite", "tar", "tgz",
+    "ttf", "wma", "woff", "woff2", "xls", "xlsx", "xz",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +23,29 @@ impl std::fmt::Display for PathError {
 }
 
 impl std::error::Error for PathError {}
+
+/// The one spelling of a path the server stores: composed accents (NFC) and
+/// plain spaces. Obsidian shows every file under this name whatever the disk
+/// says (macOS puts a narrow no-break space in screenshot names), so two
+/// spellings on the server would be one file on a device.
+pub fn canonical(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.nfc()
+        .map(|c| match c {
+            '\u{a0}' | '\u{202f}' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// Paths that fold to the same text are one file on Macs, iPhones and
+/// Windows, whose disks ignore case.
+pub fn fold(path: &str) -> String {
+    canonical(path).to_lowercase()
+}
+
+/// Longest file or folder name, in bytes, that every device can store.
+pub const MAX_NAME: usize = 255;
 
 /// A vault path: relative, `/`-separated, no empty, `.` or `..` parts, and
 /// nothing inside a `.git` folder.
@@ -44,12 +70,16 @@ pub fn validate(path: &str) -> Result<(), PathError> {
         match part {
             "" => return bad("empty component"),
             "." | ".." => return bad("dot component"),
+            _ if part.len() > MAX_NAME => return bad("a name in it is too long"),
             _ if part.eq_ignore_ascii_case(".git") => return bad(".git component"),
             _ => {}
         }
     }
     if is_server_managed(path) {
         return bad("managed by the server");
+    }
+    if canonical(path) != path {
+        return bad("not in canonical form (composed accents, plain spaces)");
     }
     Ok(())
 }
@@ -158,9 +188,19 @@ mod tests {
             "a\\b",
             "a\nb",
             ".gitattributes",
+            "Shot 1\u{202f}PM.png",
+            "a\u{a0}b.md",
+            "Cafe\u{301}.md",
+            &"é".repeat(128),
         ] {
             assert!(validate(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn canonical_names() {
+        assert_eq!(canonical("Cafe\u{301} 1\u{202f}PM.md"), "Café 1 PM.md");
+        assert_eq!(canonical("a/b.md"), "a/b.md");
     }
 
     #[test]

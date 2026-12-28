@@ -1,7 +1,7 @@
 // Interfaces the sync engine needs from its surroundings. The Obsidian
 // plugin implements them with the vault API; tests implement them in memory.
 
-import type { ChangesResponse, Hello, PushChange, PushRequest, PushResponse } from "./protocol";
+import type { ChangesResponse, Hello, LfsRef, PushChange, PushRequest, PushResponse } from "./protocol";
 
 export interface FileStat {
   path: string;
@@ -14,8 +14,15 @@ export interface VaultFs {
   /** Every file that might be synced (the engine applies the ignore rules). */
   list(): Promise<FileStat[]>;
   read(path: string): Promise<ArrayBuffer>;
-  /** Creates parent folders as needed. Returns the file's new stat. */
-  write(path: string, data: ArrayBuffer): Promise<FileStat>;
+  /**
+   * Writes a file, creating parent folders as needed, and returns its new
+   * stat. `expect` is what must be there now: the content (`null`: no file).
+   * If something else is there (the user just saved), nothing is written and
+   * the result is null. This has to be one step for text files, or a save
+   * between a check and the write would be lost. "unchecked" is for big
+   * files the caller has checked by size and time.
+   */
+  write(path: string, data: ArrayBuffer, expect: ArrayBuffer | null | "unchecked"): Promise<FileStat | null>;
   /** Removes a file (the plugin moves it to the vault's .trash). */
   remove(path: string): Promise<void>;
   stat(path: string): Promise<FileStat | null>;
@@ -45,12 +52,30 @@ export interface FileRecord {
   mtime: number;
 }
 
+/** What the server has at a path; `blob` null: nothing. */
+export interface RemoteFile {
+  blob: string | null;
+  size?: number;
+  lfs?: LfsRef;
+}
+
+/**
+ * What the device remembers. At every moment, the server's tree at commit
+ * `head` is: `todo[path]` where there is one, else `files[path].blob`, else
+ * nothing. So whatever interrupts a sync, no remote change can be forgotten.
+ */
 export interface SyncState {
   version: 1;
   serverId: string | null;
-  /** Server commit this device has applied everything up to. */
+  /** Server commit this device knows everything about. */
   head: string | null;
+  /** What this device last had in common with the server, per file. */
   files: Record<string, FileRecord>;
+  /** Remote changes known here but not (yet) applied. Written down before
+   *  the first file is touched. */
+  todo: Record<string, RemoteFile>;
+  /** When a sync last finished (ms since 1970). */
+  lastSync?: number;
   /** Renames seen in Obsidian since the last push (from -> to). */
   renames: { from: string; to: string }[];
   /** A push that was sent but whose outcome isn't recorded here yet. */
@@ -66,5 +91,5 @@ export interface StateStore {
 }
 
 export function emptyState(): SyncState {
-  return { version: 1, serverId: null, head: null, files: {}, renames: [] };
+  return { version: 1, serverId: null, head: null, files: {}, todo: {}, renames: [] };
 }

@@ -243,8 +243,8 @@ describe("sync", () => {
     for (let i = 0; i < 10; i++) phone.fs.set(`n${i}.md`, `${i}\n`);
     await phone.sync();
     mac.fs.failAfterWrites = 4;
-    await expect(mac.sync()).rejects.toThrow("simulated crash");
-    mac.fs.failAfterWrites = null;
+    await expect(mac.sync()).rejects.toThrow("killed");
+    mac.connect(server);
     await settle(mac, phone);
     expect(Object.keys(mac.fs.snapshot())).toHaveLength(10);
     expect(mac.fs.snapshot()).toEqual(phone.fs.snapshot());

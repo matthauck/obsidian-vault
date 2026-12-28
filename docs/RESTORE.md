@@ -29,9 +29,13 @@ there on this one.
 
 ```bash
 docker exec vaultd vaultctl export /tmp/restore --rev <commit-or-branch>
+docker cp vaultd:/tmp/restore ./restore
+docker exec vaultd rm -r /tmp/restore
 ```
 
-writes every file at that commit, with attachments, into an empty folder.
+The first command writes every file at that commit, with attachments, into a
+new folder inside the container. The second copies it out; without it the
+files are gone when the container is replaced.
 
 ## A quarantined or rejected push
 

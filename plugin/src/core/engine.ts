@@ -5,17 +5,20 @@
 // pull again to pick up anything another device pushed meanwhile.
 //
 // Safety rules:
-// - A local file is only overwritten or removed when it still matches what
-//   this device last synced (or the scan just before), so edits made while
-//   a sync runs are never clobbered; they go out with the next sync.
+// - What the server has is written down (`todo`) before any file is touched,
+//   and crossed off when done. See SyncState for the invariant.
+// - A local file is only overwritten or removed when it still is what this
+//   device last synced, so edits made while a sync runs are never clobbered;
+//   they go out with the next sync.
+// - One file that can't be synced is reported and never holds up the others.
 // - Every download is checked against its hash before it is written.
 // - Merging and conflict handling happen on the server, where git runs.
 
 import { gitBlobSha1, sha256Hex } from "./hash";
-import { invalidPath } from "./ignore";
+import { canonical, invalidPath } from "./ignore";
 import { OfflineError, ServerError } from "./http";
-import { PROTOCOL_VERSION, type LfsRef, type PushChange, type PushResponse, type RemoteChange } from "./protocol";
-import { emptyState, type FileRecord, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
+import { PROTOCOL_VERSION, type PushChange, type PushResponse } from "./protocol";
+import { emptyState, type FileRecord, type RemoteFile, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
 
 export { OfflineError, ServerError };
 
@@ -24,14 +27,6 @@ export class StoppedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "StoppedError";
-  }
-}
-
-/** Something changed under us mid-sync; just sync again shortly. */
-export class RetryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "RetryError";
   }
 }
 
@@ -57,6 +52,8 @@ export interface SyncReport {
   conflicts: string[];
   /** Files that can't be synced, each with the reason. */
   problems: string[];
+  /** Remote changes still waiting to be applied here. */
+  waiting: number;
   /** A message from the server for the owner. */
   warning?: string;
   head: string | null;
@@ -71,13 +68,17 @@ interface Local {
 type Scan = Map<string, Local>;
 
 /** Paths that a case-insensitive disk treats as the same file. */
-const fold = (path: string) => path.normalize("NFC").toLowerCase();
+const fold = (path: string) => canonical(path).toLowerCase();
 
 const randomId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-/** Save progress this often while downloading, so a killed first sync
- *  doesn't start from nothing. */
+/** Save progress this often while downloading. Less often only means that
+ *  more files are hashed again after being killed. */
 const SAVE_EVERY = 100;
+
+/** From this size, files are attachments that no editor saves as you type,
+ *  and too big to hold twice in a phone's memory. */
+const BIG = 5 * 1024 * 1024;
 
 export class SyncEngine {
   private state: SyncState | null = null;
@@ -85,6 +86,14 @@ export class SyncEngine {
   /** path -> hash of untracked files, so they aren't re-read every sync. */
   private hashCache = new Map<string, Local>();
   private maxUpload = Infinity;
+  /** Files that are there but can't be read or synced: neither edits nor
+   *  deletes, so they are left alone. */
+  private untouchable = new Set<string>();
+  /** Synced path -> path on this disk, where they differ only in case. */
+  private onDisk = new Map<string, string>();
+  /** Pushes the server refused, and what was refused, so that the same body
+   *  isn't uploaded again every minute. */
+  private refused = new Map<string, { key: string; why: string }>();
 
   constructor(
     private fs: VaultFs,
@@ -117,9 +126,23 @@ export class SyncEngine {
     return this.state;
   }
 
+  /** When a sync last finished, if ever (ms since 1970). */
+  async lastSync(): Promise<number | undefined> {
+    return (await this.loadState()).lastSync;
+  }
+
   async sync(): Promise<SyncReport> {
     const st = await this.loadState();
-    const report: SyncReport = { downloaded: [], removed: [], pushed: [], marked: [], conflicts: [], problems: [], head: st.head };
+    const report: SyncReport = {
+      downloaded: [],
+      removed: [],
+      pushed: [],
+      marked: [],
+      conflicts: [],
+      problems: [],
+      waiting: 0,
+      head: st.head,
+    };
 
     const hello = await this.t.hello();
     if (hello.protocol !== PROTOCOL_VERSION) {
@@ -130,12 +153,10 @@ export class SyncEngine {
     if (hello.stopped) throw new StoppedError(hello.stopped);
     this.maxUpload = hello.max_upload_bytes ?? Infinity;
     if (hello.warning) report.warning = hello.warning;
-    if (st.serverId && st.serverId !== hello.server_id) {
-      this.log("server repo changed; starting over (nothing is deleted)");
+    if ((st.serverId && st.serverId !== hello.server_id) || hello.reset) {
+      this.log(hello.reset ? "server asked this device to start over" : "server repo changed; starting over (nothing is deleted)");
       this.forget(st);
-    } else if (hello.reset) {
-      this.log("server asked this device to start over");
-      this.forget(st);
+      st.serverId = hello.server_id;
       // Saved before the full listing ends the reset on the server: if we
       // are killed halfway, the old state must not send the deletes again.
       await this.store.save(st);
@@ -144,26 +165,27 @@ export class SyncEngine {
     for (const r of this.pendingRenames.splice(0)) addRename(st, r.from, r.to);
 
     let scan = await this.scan(st, report);
+    await this.adoptFinished(st, scan);
     await this.settleInflight(st, scan, report);
     await this.pull(st, scan, st.head, report);
-    if (st.scope !== this.opts.scope && (await this.pull(st, scan, null, report))) st.scope = this.opts.scope;
-
-    const changes = this.localChanges(st, scan, report);
-    if (changes.length > 0) {
-      // (A vault that suddenly looks empty sends a mass delete, which the
-      // server quarantines and stops this device for review.)
-      const preHead = st.head;
-      const resp = await this.pushChanges(st, changes);
-      await this.applyResults(st, scan, changes, resp, report);
-      delete st.inflight;
-      await this.store.save(st);
-      // Pick up anything another device committed between our pull and push.
-      scan = await this.scan(st, report);
-      await this.pull(st, scan, preHead, report);
-    } else {
-      st.renames = [];
+    if (st.scope !== this.opts.scope) {
+      await this.pull(st, scan, null, report);
+      st.scope = this.opts.scope;
     }
+
+    const changes = await this.localChanges(st, scan, report);
+    const sent = changes.length > 0 ? await this.pushChanges(st, changes, report) : null;
+    if (sent) {
+      this.applyResults(st, scan, sent.changes, sent.resp, report);
+      // Pick up what the push did, and anything another device committed.
+      scan = await this.scan(st, report);
+      await this.pull(st, scan, st.head, report);
+    }
+    // Keep only renames that still have to be sent (the file is held back).
+    st.renames = st.renames.filter((r) => st.files[r.from] && !scan.has(r.from) && scan.has(r.to));
+    st.lastSync = Date.now();
     await this.store.save(st);
+    report.waiting = Object.keys(st.todo).length;
     report.head = st.head;
     return report;
   }
@@ -171,6 +193,7 @@ export class SyncEngine {
   private forget(st: SyncState) {
     st.head = null;
     st.files = {};
+    st.todo = {};
     st.renames = [];
     delete st.inflight;
   }
@@ -187,14 +210,14 @@ export class SyncEngine {
     const resp = await this.t.pushResult(sent.id);
     if (resp) {
       this.log("recovered the outcome of an interrupted push");
-      await this.applyResults(st, scan, sent.changes, resp, report);
+      this.applyResults(st, scan, sent.changes, resp, report);
     } else {
       // It never got there: its renames are still to be sent.
       const later = st.renames;
       st.renames = [];
       for (const r of [...sent.renames, ...later]) addRename(st, r.from, r.to);
+      delete st.inflight;
     }
-    delete st.inflight;
     await this.store.save(st);
   }
 
@@ -202,47 +225,82 @@ export class SyncEngine {
 
   private async scan(st: SyncState, report: SyncReport): Promise<Scan> {
     const scan: Scan = new Map();
-    for (const f of await this.fs.list()) {
-      if (this.opts.isIgnored(f.path)) continue;
-      const invalid = invalidPath(f.path);
+    this.untouchable.clear();
+    const files = (await this.fs.list()).filter((f) => !this.opts.isIgnored(f.path));
+    this.matchCase(
+      st,
+      files.map((f) => f.path),
+    );
+    const synced = new Map([...this.onDisk].map(([s, disk]) => [disk, s]));
+    for (const f of files) {
+      const path = synced.get(f.path) ?? f.path;
+      const invalid = invalidPath(path);
       if (invalid) {
-        addProblem(report, f.path, invalid);
+        addProblem(report, path, invalid);
+        this.untouchable.add(path);
         continue;
       }
-      const rec = st.files[f.path];
-      const cached = this.hashCache.get(f.path);
+      const rec = st.files[path];
+      const cached = this.hashCache.get(path);
       let sha: string;
       if (rec && rec.size === f.size && rec.mtime === f.mtime) sha = rec.sha256;
       else if (cached && cached.size === f.size && cached.mtime === f.mtime) sha = cached.sha256;
       else {
-        sha = await sha256Hex(await this.fs.read(f.path));
-        this.hashCache.set(f.path, { size: f.size, mtime: f.mtime, sha256: sha });
+        try {
+          sha = await sha256Hex(await this.fs.read(f.path));
+        } catch (e) {
+          if (!(await this.fs.stat(f.path))) continue; // deleted meanwhile
+          // There but unreadable: that is not a delete.
+          addProblem(report, path, `can't be read here (${message(e)})`);
+          this.untouchable.add(path);
+          continue;
+        }
+        this.hashCache.set(path, { size: f.size, mtime: f.mtime, sha256: sha });
       }
       if (rec && rec.sha256 === sha) {
         rec.size = f.size;
         rec.mtime = f.mtime;
       }
-      scan.set(f.path, { size: f.size, mtime: f.mtime, sha256: sha });
+      scan.set(path, { size: f.size, mtime: f.mtime, sha256: sha });
     }
     return scan;
   }
 
-  /** True if the file is exactly as the scan saw it (or still absent). */
-  private async unchangedSinceScan(path: string, scan: Scan): Promise<boolean> {
-    const now = await this.fs.stat(path);
-    const then = scan.get(path);
-    if (!now && !then) return true;
-    if (!now || !then) return false;
-    if (now.size !== then.size) return false;
-    // Touched but maybe not changed: only the content counts.
-    return now.mtime === then.mtime || (await sha256Hex(await this.fs.read(path))) === then.sha256;
+  /**
+   * On a disk that ignores case, a folder can keep its old spelling (`Trips`)
+   * when its files arrive as `trips/a.md`. That is the same file, not a
+   * rename; treating it as one would make two devices rename it back and
+   * forth forever. Only a rename the user made here counts as one.
+   */
+  private matchCase(st: SyncState, listed: string[]) {
+    this.onDisk.clear();
+    const strangers = listed.filter((p) => !st.files[p]);
+    if (!strangers.length) return;
+    const here = new Set(listed);
+    const known = new Map<string, string>();
+    for (const p of [...Object.keys(st.todo), ...Object.keys(st.files)]) {
+      const gone = !st.files[p] && st.todo[p].blob === null;
+      if (!here.has(p) && !gone && !this.opts.isIgnored(p)) known.set(fold(p), p);
+    }
+    if (!known.size) return;
+    const renamed = [...st.renames, ...this.pendingRenames].map((r) => r.to);
+    for (const p of strangers) {
+      const k = known.get(fold(p));
+      if (!k || renamed.some((to) => p === to || p.startsWith(to + "/"))) continue;
+      this.onDisk.set(k, p);
+      known.delete(fold(p));
+    }
+  }
+
+  private disk(path: string): string {
+    return this.onDisk.get(path) ?? path;
   }
 
   // ---- pulling --------------------------------------------------------------
 
-  /** False if some file had to be skipped. Then `head` stays where it was, so
-   *  the next sync is told about that file again. */
-  private async pull(st: SyncState, scan: Scan, since: string | null, report: SyncReport): Promise<boolean> {
+  /** Learns what changed on the server since `since` (null: everything), and
+   *  applies what can be applied. */
+  private async pull(st: SyncState, scan: Scan, since: string | null, report: SyncReport) {
     const resp = await this.t.changes(since);
     if (since !== null && resp.full) {
       // The server doesn't know the commit we synced to: it was restored
@@ -250,108 +308,200 @@ export class SyncEngine {
       // be overwritten or removed; compare everything instead.
       this.log("the server went back in time; starting over (nothing is deleted)");
       this.forget(st);
-      await this.store.save(st);
     }
-    let complete = true;
-    let applied = 0;
-    const apply = async (ch: RemoteChange) => {
-      if (!(await this.applyRemote(st, scan, ch, report))) complete = false;
-      else if (++applied % SAVE_EVERY === 0) await this.store.save(st);
-    };
-    const listed = new Set<string>();
-    // Deletes first: a rename that only changes case is a delete and a new
-    // file that are the same file on a case-insensitive disk.
-    const ordered = [...resp.changes.filter((c) => c.op === "delete"), ...resp.changes.filter((c) => c.op !== "delete")];
-    for (const ch of ordered) {
+    const news: Record<string, RemoteFile> = {};
+    for (const ch of resp.changes) {
       if (this.opts.isIgnored(ch.path)) continue;
-      listed.add(ch.path);
-      await apply(ch);
+      news[ch.path] = ch.op === "delete" ? { blob: null } : { blob: ch.blob, size: ch.size, lfs: ch.lfs };
     }
     if (resp.full) {
-      const gone = Object.keys(st.files).filter((p) => !listed.has(p) && !this.opts.isIgnored(p));
+      const gone = Object.keys(st.files).filter((p) => !news[p] && !this.opts.isIgnored(p));
       const max = this.opts.maxRemoteDeletes ?? 20;
       if (gone.length > max) {
         throw new StoppedError(`the server's file list would remove ${gone.length} files here; stopping to be safe`);
       }
-      for (const path of gone) await apply({ op: "delete", path });
+      for (const path of gone) news[path] = { blob: null };
+      st.todo = {};
     }
-    if (complete) st.head = resp.head;
-    await this.store.save(st);
-    return complete;
+    const changed = resp.full || st.head !== resp.head || !!st.inflight;
+    Object.assign(st.todo, news);
+    st.head = resp.head;
+    delete st.inflight; // its outcome is in `files` now (see applyResults)
+    for (const [path, want] of Object.entries(st.todo)) {
+      if (this.opts.isIgnored(path) || (st.files[path]?.blob ?? null) === want.blob) delete st.todo[path];
+    }
+    if (changed) await this.store.save(st);
+
+    // Deletes first: a rename that only changes case is a delete and a new
+    // file that are the same file on a case-insensitive disk.
+    const paths = Object.keys(st.todo);
+    const ordered = [...paths.filter((p) => st.todo[p].blob === null), ...paths.filter((p) => st.todo[p].blob !== null)];
+    let applied = 0;
+    for (const path of ordered) {
+      try {
+        if (!(await this.applyRemote(st, scan, path, st.todo[path], report))) continue;
+        delete st.todo[path];
+        if (++applied % SAVE_EVERY === 0) await this.store.save(st);
+      } catch (e) {
+        if (stopsSync(e)) throw e;
+        addProblem(report, path, `the server's version can't be put here (${message(e)})`);
+      }
+    }
+    if (applied) await this.store.save(st);
   }
 
-  /** False if the file couldn't be brought up to date now. */
-  private async applyRemote(st: SyncState, scan: Scan, ch: RemoteChange, report: SyncReport): Promise<boolean> {
-    const path = ch.path;
+  /** Brings one file to what the server has. False if that has to wait. */
+  private async applyRemote(st: SyncState, scan: Scan, path: string, want: RemoteFile, report: SyncReport): Promise<boolean> {
+    if (this.untouchable.has(path)) return false;
     const rec = st.files[path];
     const loc = scan.get(path);
-    if (ch.op === "upsert") {
-      if (rec && rec.blob === ch.blob) return true; // already have it (local edits go out in the push)
-      if (loc && !rec) {
-        // A file we never synced is already here: adopt it if identical,
-        // otherwise the push lets the server merge or keep both.
-        if (await this.localMatches(path, loc, ch.blob, ch.lfs)) {
-          st.files[path] = { blob: ch.blob, sha256: loc.sha256, size: loc.size, mtime: loc.mtime };
-        }
-        return true;
-      }
-      const dirty = loc ? loc.sha256 !== rec?.sha256 : !!rec;
-      if (dirty) return true; // local edit or local delete wins here; the push sorts it out
-      if (!loc && (await this.fs.stat(path))) {
-        const twin = [...scan.keys()].find((p) => fold(p) === fold(path));
-        if (twin) addProblem(report, path, `this device can't tell it apart from ${twin}; rename one of them`);
-        return false;
-      }
-      if (!(await this.download(st, scan, path, ch.blob, ch.lfs, ch.size))) return false;
-      report.downloaded.push(path);
-    } else {
+    if (want.blob === null) {
       if (!rec) return true; // never synced here: keep it (a local new file gets pushed)
-      if (loc && loc.sha256 !== rec.sha256) return true; // edited here: the edit wins
       if (loc) {
+        if (loc.sha256 !== rec.sha256) return false; // edited here: the edit goes out in the push
         if (!(await this.unchangedSinceScan(path, scan))) return false;
-        this.opts.onLocalWrite?.(path);
-        await this.fs.remove(path);
+        this.opts.onLocalWrite?.(this.disk(path));
+        await this.fs.remove(this.disk(path));
         scan.delete(path);
         report.removed.push(path);
       }
       delete st.files[path];
+      return true;
     }
+    if (loc ? loc.sha256 !== rec?.sha256 : rec) {
+      // Edited, deleted or never synced here. If it happens to be what the
+      // server has, fine. Otherwise the push sorts it out, and this waits
+      // for the outcome (or for the user to undo the edit).
+      if (loc && (await this.isRemote(path, loc, want))) {
+        st.files[path] = record(want.blob, loc.sha256, loc);
+        return true;
+      }
+      return loc !== undefined && (await this.repairTorn(st, scan, path, want, loc));
+    }
+    const invalid = invalidPath(path);
+    if (invalid) {
+      addProblem(report, path, invalid);
+      return false;
+    }
+    if (!loc && (await this.fs.stat(this.disk(path)))) {
+      const twin = [...scan.keys()].find((p) => p !== path && fold(p) === fold(path));
+      // (A file that is new here is about to be pushed; the server then makes
+      // the two one.)
+      if (twin && st.files[twin]) addProblem(report, path, `this device can't tell it apart from ${twin}; rename one of them`);
+      if (!twin) addProblem(report, path, IN_THE_WAY);
+      return false;
+    }
+    if (!(await this.write(st, scan, path, want, await this.download(path, want)))) {
+      // An edit made meanwhile just waits, but something that was no file in
+      // the scan (an empty folder with this name) would stay in the way.
+      if (!loc) addProblem(report, path, IN_THE_WAY);
+      return false;
+    }
+    report.downloaded.push(path);
     return true;
   }
 
-  private async localMatches(path: string, loc: Local, blob: string, lfs?: LfsRef): Promise<boolean> {
-    if (lfs) return loc.sha256 === lfs.oid;
-    return (await gitBlobSha1(await this.fs.read(path))) === blob;
+  /** Crosses off changes that were applied just before we were killed. Has
+   *  to happen before newer changes replace what `todo` says. */
+  private async adoptFinished(st: SyncState, scan: Scan) {
+    for (const [path, want] of Object.entries(st.todo)) {
+      const rec = st.files[path];
+      const loc = scan.get(path);
+      if (this.untouchable.has(path)) continue;
+      if (want.blob === null) {
+        if (loc) continue;
+        delete st.files[path];
+      } else {
+        if (!loc || loc.sha256 === rec?.sha256 || !(await this.isRemote(path, loc, want))) continue;
+        st.files[path] = record(want.blob, loc.sha256, loc);
+      }
+      delete st.todo[path];
+    }
   }
 
-  /** Downloads, verifies and writes one file. False if skipped because the
-   *  local file changed since the scan. */
-  private async download(st: SyncState, scan: Scan, path: string, blob: string, lfs?: LfsRef, size?: number): Promise<boolean> {
-    const data = lfs ? await this.t.downloadLfs(lfs.oid, lfs.size) : await this.t.downloadBlob(blob, size);
-    const sha = await sha256Hex(data);
-    if (lfs ? sha !== lfs.oid : (await gitBlobSha1(data)) !== blob) {
-      throw new Error(`download of ${path} failed its hash check; nothing was written`);
+  /** Whether the local file is exactly what the server has. */
+  private async isRemote(path: string, loc: Local, want: RemoteFile): Promise<boolean> {
+    if (want.lfs) return loc.sha256 === want.lfs.oid;
+    if (want.size !== undefined && want.size !== loc.size) return false;
+    try {
+      const data = await this.fs.read(this.disk(path));
+      return (await sha256Hex(data)) === loc.sha256 && (await gitBlobSha1(data)) === want.blob;
+    } catch {
+      return false; // changed or gone meanwhile; the next sync looks again
     }
-    if (!(await this.unchangedSinceScan(path, scan))) return false;
-    this.opts.onLocalWrite?.(path);
-    const stat = await this.fs.write(path, data);
-    st.files[path] = { blob, sha256: sha, size: stat.size, mtime: stat.mtime };
-    scan.set(path, { size: stat.size, mtime: stat.mtime, sha256: sha });
+  }
+
+  /**
+   * Phones write big files in pieces, so being killed can leave the first
+   * part of one. That is no edit; without this it would come back as a
+   * broken conflict copy.
+   */
+  private async repairTorn(st: SyncState, scan: Scan, path: string, want: RemoteFile, loc: Local): Promise<boolean> {
+    if (!want.size || want.size < BIG || loc.size >= want.size) return false;
+    const data = await this.download(path, want);
+    if ((await sha256Hex(data.slice(0, loc.size))) !== loc.sha256) return false;
+    return this.write(st, scan, path, want, data);
+  }
+
+  private async download(path: string, want: RemoteFile): Promise<ArrayBuffer> {
+    const blob = want.blob as string;
+    const data = want.lfs ? await this.t.downloadLfs(want.lfs.oid, want.lfs.size) : await this.t.downloadBlob(blob, want.size);
+    const ok = want.lfs ? (await sha256Hex(data)) === want.lfs.oid : (await gitBlobSha1(data)) === blob;
+    if (!ok) throw new Error("the download is damaged; nothing was written");
+    return data;
+  }
+
+  /** Writes a downloaded file. False if the local file isn't what the scan
+   *  saw any more. */
+  private async write(st: SyncState, scan: Scan, path: string, want: RemoteFile, data: ArrayBuffer): Promise<boolean> {
+    const loc = scan.get(path);
+    const disk = this.disk(path);
+    let expect: ArrayBuffer | null | "unchecked" = null;
+    if (loc && loc.size >= BIG) {
+      if (!(await this.unchangedSinceScan(path, scan))) return false;
+      expect = "unchecked";
+    } else if (loc) {
+      if (!(await this.fs.stat(disk))) return false;
+      expect = await this.fs.read(disk);
+      if ((await sha256Hex(expect)) !== loc.sha256) return false;
+    }
+    this.opts.onLocalWrite?.(disk);
+    const stat = await this.fs.write(disk, data, expect);
+    if (!stat) return false;
+    const sha256 = await sha256Hex(data);
+    // The stat may already be that of a save by the user right after our
+    // write. Not trusting it makes the next scan look at the content.
+    const trust = data.byteLength >= BIG && stat.size === data.byteLength;
+    st.files[path] = { blob: want.blob as string, sha256, size: trust ? stat.size : -1, mtime: trust ? stat.mtime : -1 };
+    scan.set(path, { size: stat.size, mtime: stat.mtime, sha256 });
     this.hashCache.delete(path);
     return true;
   }
 
+  /** True if the file is exactly as the scan saw it (or still absent). */
+  private async unchangedSinceScan(path: string, scan: Scan): Promise<boolean> {
+    const now = await this.fs.stat(this.disk(path));
+    const then = scan.get(path);
+    if (!now && !then) return true;
+    if (!now || !then || now.size !== then.size) return false;
+    // Touched but maybe not changed: only the content counts.
+    if (now.mtime === then.mtime && now.size >= BIG) return true;
+    return (await sha256Hex(await this.fs.read(this.disk(path)))) === then.sha256;
+  }
+
   // ---- pushing --------------------------------------------------------------
 
-  private localChanges(st: SyncState, scan: Scan, report: SyncReport): PushChange[] {
+  private async localChanges(st: SyncState, scan: Scan, report: SyncReport): Promise<PushChange[]> {
     const untracked = new Set([...scan.keys()].filter((p) => !st.files[p]));
-    const missing = new Set(Object.keys(st.files).filter((p) => !scan.has(p) && !this.opts.isIgnored(p)));
+    const missing = new Set(
+      Object.keys(st.files).filter((p) => !scan.has(p) && !this.opts.isIgnored(p) && !this.untouchable.has(p)),
+    );
+    const deletes: PushChange[] = [];
     const changes: PushChange[] = [];
 
     const rename = (from: string, to: string) => {
-      const rec = st.files[from] as FileRecord;
       const loc = scan.get(to) as Local;
-      changes.push({ op: "rename", from, path: to, base: rec.blob, sha256: loc.sha256, size: loc.size });
+      changes.push({ op: "rename", from, path: to, base: st.files[from].blob, sha256: loc.sha256, size: loc.size });
       missing.delete(from);
       untracked.delete(to);
     };
@@ -359,11 +509,21 @@ export class SyncEngine {
     for (const r of st.renames) {
       if (missing.has(r.from) && untracked.has(r.to)) rename(r.from, r.to);
     }
+    // ...files of a folder whose name only changed case...
+    const byFold = new Map([...untracked].map((p) => [fold(p), p]));
+    for (const from of [...missing]) {
+      const to = byFold.get(fold(from));
+      if (to && untracked.has(to)) rename(from, to);
+    }
     // ...and moves we can see by identical content (folder renames, the
     // settings folder, or changes made while Obsidian was closed).
+    const byHash = new Map<string, string[]>();
+    for (const p of untracked) {
+      const sha = (scan.get(p) as Local).sha256;
+      byHash.set(sha, [...(byHash.get(sha) ?? []), p]);
+    }
     for (const from of [...missing]) {
-      const sha = st.files[from].sha256;
-      const candidates = [...untracked].filter((u) => scan.get(u)?.sha256 === sha);
+      const candidates = (byHash.get(st.files[from].sha256) ?? []).filter((p) => untracked.has(p));
       if (candidates.length === 1) rename(from, candidates[0]);
     }
 
@@ -377,100 +537,138 @@ export class SyncEngine {
       const loc = scan.get(path) as Local;
       changes.push({ op: "upsert", path, base: null, sha256: loc.sha256, size: loc.size });
     }
+    const twins = new Set([...scan.keys()].map(fold));
     for (const path of missing) {
-      changes.push({ op: "delete", path, base: st.files[path].blob });
+      // Not in the listing but still on disk (not indexed yet, no permission
+      // to read it): not deleted.
+      if (!twins.has(fold(path)) && (await this.fs.stat(this.disk(path)))) {
+        addProblem(report, path, "it is on this device, but Obsidian doesn't list it (check its permissions)");
+        continue;
+      }
+      deletes.push({ op: "delete", path, base: st.files[path].blob });
     }
-    // A file over the server's limit must not hold up all the others.
-    return changes.filter((c) => {
-      if (c.op === "delete" || c.size <= this.maxUpload) return true;
-      addProblem(report, c.path, `it is larger than the server's limit of ${Math.floor(this.maxUpload / 1048576)} MB`);
+
+    // Leave out what the server won't take; it must not hold up the rest.
+    const refused = this.refused;
+    this.refused = new Map();
+    const send = changes.filter((c) => {
+      if (c.op === "delete") return true;
+      const key = refusalKey(st, c);
+      let why = refused.get(c.path)?.key === key ? refused.get(c.path)?.why : undefined;
+      if (c.size > this.maxUpload) why = `it is larger than the server's limit of ${Math.floor(this.maxUpload / 1048576)} MB`;
+      if (!why) return true;
+      this.refused.set(c.path, { key, why });
+      addProblem(report, c.path, why);
       return false;
     });
+    return [...deletes, ...send];
   }
 
-  private async pushChanges(st: SyncState, changes: PushChange[]): Promise<PushResponse> {
+  /** Uploads and pushes. Null if there was nothing left to push. */
+  private async pushChanges(
+    st: SyncState,
+    all: PushChange[],
+    report: SyncReport,
+  ): Promise<{ changes: PushChange[]; resp: PushResponse } | null> {
     const bodies = new Map<string, string>(); // sha256 -> a path holding it
-    for (const c of changes) {
-      if (c.op !== "delete") bodies.set(c.sha256, c.path);
-    }
+    for (const c of all) if (c.op !== "delete") bodies.set(c.sha256, c.path);
+    const failed = new Set<string>();
     const upload = async (shas: string[]) => {
       for (const sha of shas) {
-        const path = bodies.get(sha) as string;
-        const data = await this.fs.read(path);
-        if ((await sha256Hex(data)) !== sha) {
-          throw new RetryError(`${path} changed while syncing`);
+        const path = bodies.get(sha);
+        if (!path) continue;
+        try {
+          const data = await this.fs.read(this.disk(path));
+          // Edited since the scan: it goes out with the next sync.
+          if ((await sha256Hex(data)) !== sha) failed.add(sha);
+          else await this.t.upload(sha, data);
+        } catch (e) {
+          if (stopsSync(e)) throw e;
+          failed.add(sha);
+          addProblem(report, path, `can't be uploaded (${message(e)})`);
         }
-        await this.t.upload(sha, data);
       }
     };
     await upload(await this.t.missing([...bodies.keys()]));
-    // Remember what is being sent, in case the response gets lost.
-    const id = randomId();
-    st.inflight = { id, changes, renames: st.renames };
-    st.renames = [];
-    await this.store.save(st);
-    const req = { protocol: PROTOCOL_VERSION, id, changes };
+    const ready = () => all.filter((c) => c.op === "delete" || !failed.has(c.sha256));
+    let changes = ready();
+    if (!changes.length) return null;
+
+    const send = async (): Promise<PushResponse> => {
+      // Remember what is being sent, in case the response gets lost.
+      const id = randomId();
+      const sending = new Set(changes.map((c) => c.path));
+      const renames = [...(st.inflight?.renames ?? []), ...st.renames];
+      st.inflight = { id, changes, renames: renames.filter((r) => sending.has(r.to)) };
+      st.renames = renames.filter((r) => !sending.has(r.to));
+      await this.store.save(st);
+      return this.t.push({ protocol: PROTOCOL_VERSION, id, changes });
+    };
     try {
-      return await this.t.push(req);
-    } catch (e) {
-      if (e instanceof ServerError && e.code === "missing_upload") {
+      try {
+        return { resp: await send(), changes };
+      } catch (e) {
+        if (!(e instanceof ServerError && e.code === "missing_upload")) throw e;
         await upload([...bodies.keys()]);
-        return await this.t.push(req);
+        changes = ready();
+        return changes.length ? { resp: await send(), changes } : null;
       }
-      if (e instanceof ServerError && (e.code === "quarantined" || e.code === "stopped")) {
-        throw new StoppedError(e.message);
-      }
+    } catch (e) {
+      if (e instanceof ServerError && (e.code === "quarantined" || e.code === "stopped")) throw new StoppedError(e.message);
       throw e;
     }
   }
 
-  private async applyResults(st: SyncState, scan: Scan, changes: PushChange[], resp: PushResponse, report: SyncReport) {
-    const pushed = new Map<string, { sha256: string } | null>(); // null = deleted
+  /**
+   * Records what a push did. Touches no files, so it can't be interrupted
+   * halfway: where the server ended up with something else (merged, kept,
+   * conflict), what we sent becomes the common base, and the pull that
+   * follows brings the server's version like any other remote change.
+   */
+  private applyResults(st: SyncState, scan: Scan, changes: PushChange[], resp: PushResponse, report: SyncReport) {
+    const sent = new Map<string, string | null>(); // path -> sha256; null: deleted
+    const blocked = new Set<string>();
+    for (const r of resp.results) if (r.status === "blocked") blocked.add(r.path);
     for (const c of changes) {
-      if (c.op === "upsert") pushed.set(c.path, { sha256: c.sha256 });
-      else if (c.op === "delete") pushed.set(c.path, null);
-      else {
-        pushed.set(c.from, null);
-        pushed.set(c.path, { sha256: c.sha256 });
+      if (blocked.has(c.path)) {
+        // Nothing changed on the server, also not at a rename's old path.
+        const why = resp.results.find((r) => r.path === c.path)?.reason ?? "the server refused it";
+        addProblem(report, c.path, why);
+        this.refused.set(c.path, { key: refusalKey(st, c), why });
+        const r = st.inflight?.renames.find((x) => x.to === c.path);
+        if (r) st.renames.push(r);
+        continue;
       }
+      if (c.op === "rename") sent.set(c.from, null);
+      sent.set(c.path, c.op === "delete" ? null : c.sha256);
       report.pushed.push(c.path);
     }
-    // Removals first, for renames that only change case (see pull).
-    const results = [...resp.results.filter((r) => r.blob === null), ...resp.results.filter((r) => r.blob !== null)];
-    for (const r of results) {
+    for (const r of resp.results) {
       if (r.status === "conflict_copy") report.conflicts.push(r.path);
       if (r.status === "marked") report.marked.push(r.path);
-      const mine = pushed.get(r.path);
-      const loc = scan.get(r.path);
-      const rec = st.files[r.path];
-      if (r.accepted && mine !== undefined) {
-        if (r.blob === null || mine === null) delete st.files[r.path];
-        else st.files[r.path] = record(r.blob, mine.sha256, loc);
-        continue;
-      }
-      // The server ended up with something else (merged, kept, conflict,
-      // conflict copy): make this device match, but only if the file here is
-      // still what we sent (or, for a path we didn't send, last synced).
-      const expected = mine === undefined ? rec?.sha256 : mine?.sha256;
-      if (loc?.sha256 !== expected || !(await this.unchangedSinceScan(r.path, scan))) {
-        // Edited since. The server has merged what we sent, so that is what
-        // the next edit must be compared against, not the older base.
-        if (mine && r.blob !== null && r.sent) st.files[r.path] = record(r.sent, mine.sha256, loc);
-        continue;
-      }
-      if (r.blob === null) {
-        if (loc) {
-          this.opts.onLocalWrite?.(r.path);
-          await this.fs.remove(r.path);
-          scan.delete(r.path);
-        }
-        delete st.files[r.path];
-      } else if (await this.download(st, scan, r.path, r.blob, r.lfs)) {
-        report.downloaded.push(r.path);
-      }
+      const mine = sent.get(r.path);
+      if (mine === undefined) continue; // new to us; the pull brings it
+      const blob = r.accepted ? r.blob : r.sent;
+      // Stored under another name: here it goes, and that one comes.
+      if (r.status === "moved") st.todo[r.path] = { blob: null };
+      if (mine === null || !blob) delete st.files[r.path];
+      else st.files[r.path] = record(blob, mine, scan.get(r.path));
     }
+    // `inflight` stays until the pull has saved this together with `head`.
   }
 }
+
+const IN_THE_WAY = "something else with this name is on this device, maybe an empty folder; rename or remove it";
+
+/** Errors that end the sync, as opposed to a problem with one file. */
+function stopsSync(e: unknown): boolean {
+  return e instanceof OfflineError || e instanceof StoppedError || (e instanceof ServerError && [401, 403, 423].includes(e.status));
+}
+
+const message = (e: unknown) => (e as Error)?.message ?? String(e);
+
+/** What was refused, and in which state of the server. */
+const refusalKey = (st: SyncState, c: PushChange) => `${c.op === "delete" ? "" : c.sha256} ${st.head}`;
 
 /** A file record. The local size and time are only kept if the scan saw this
  *  very content; otherwise the next scan has to hash the file. */

@@ -138,6 +138,9 @@ pub enum Status {
     /// Another device renamed this file; the device's edit was applied at
     /// the new name, and this path is gone.
     Moved,
+    /// Not stored; `reason` says why. The device keeps its file, and nothing
+    /// about it changed on the server.
+    Blocked,
 }
 
 /// What is at a path on the server after the push.
@@ -157,6 +160,8 @@ pub struct PushResult {
     /// merge base for its next push.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

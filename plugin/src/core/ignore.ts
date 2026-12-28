@@ -6,11 +6,18 @@ export const PLUGIN_ID = "vaultsync";
 /** Its settings hold a GitHub token, so they never leave the device. */
 const BRAT_ID = "obsidian42-brat";
 
+/** The one spelling of a path the server stores, which is also how Obsidian
+ *  shows it. Mirrors `canonical` in crates/vaultd-core/src/paths.rs. */
+export const canonical = (path: string) => path.normalize("NFC").replace(/[\u00a0\u202f]/g, " ");
+
+const bytes = (s: string) => new TextEncoder().encode(s).length;
+
 /** Why the server would refuse this path, or null if it is fine. Mirrors
  *  `validate` in crates/vaultd-core/src/paths.rs. */
 export function invalidPath(path: string): string | null {
   if (/[\\\0\n\r]/.test(path)) return "its name has a backslash or line break";
-  if (new TextEncoder().encode(path).length > 1024) return "its path is too long";
+  if (bytes(path) > 1024 || path.split("/").some((p) => bytes(p) > 255)) return "its name is too long";
+  if (canonical(path) !== path) return "its name has special spaces or split accents; rename it";
   return null;
 }
 
@@ -28,6 +35,8 @@ export function makeIgnore(configDir: string, extra: string[] = [], opts: Ignore
     `${cfg}/workspace.json`,
     `${cfg}/workspace-mobile.json`,
     `${cfg}/workspaces.json`,
+    // Which plugins are on. Another device's list could turn this one off.
+    `${cfg}/community-plugins.json`,
   ]);
   const extraRes = extra.map((p) => p.trim()).filter((p) => p && !p.startsWith("#")).map(globToRegExp);
 

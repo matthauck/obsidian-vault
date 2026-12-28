@@ -40,7 +40,8 @@ cargo test                       # server rules and API, with real git
 cargo build --release            # the plugin tests start these binaries
 cd plugin && npm ci
 npm test                         # end-to-end + randomized 3-device runs
-FUZZ_SEEDS=50 FUZZ_STEPS=400 npx vitest run tests/fuzz.test.ts   # longer
+FUZZ_SEEDS=50 FUZZ_STEPS=400 npx vitest run tests/fuzz-1    # longer
+FROM=1000 N=50 npx vitest run tests/fuzz-disk             # more, on a real folder
 npm run build                    # plugin/main.js
 ```
 

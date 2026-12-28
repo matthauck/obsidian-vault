@@ -189,7 +189,11 @@ async fn auth(State(st): State<AppState>, mut req: Request, next: Next) -> Respo
         }
     }
     req.extensions_mut().insert(Device(device));
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    resp.headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    resp
 }
 
 async fn hello(
@@ -347,6 +351,8 @@ async fn upload(
     tokio::fs::rename(&tmp, &dest)
         .await
         .map_err(anyhow::Error::from)?;
+    let dir = layout.uploads();
+    blocking(move || Ok(store::sync_dir(&dir)?)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

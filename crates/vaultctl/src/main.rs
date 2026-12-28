@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use vaultd::store::{self, MirrorState, Registry};
 use vaultd::Vault;
 use vaultd_core::paths;
-use vaultd_core::protocol::{PushChange, PushRequest, PROTOCOL_VERSION};
+use vaultd_core::protocol::{PushChange, PushRequest, Status, PROTOCOL_VERSION};
 
 #[derive(Parser)]
 #[command(version, about = "Admin CLI for vaultd")]
@@ -35,6 +35,9 @@ enum Cmd {
         /// tokens. Matches the plugin's "Sync other plugins' settings".
         #[arg(long)]
         plugin_settings: bool,
+        /// Go ahead although symbolic links are left out.
+        #[arg(long)]
+        skip_symlinks: bool,
     },
     /// Compare a folder with the server's files (after an import or a first
     /// sync). Exits non-zero on any difference.
@@ -45,6 +48,9 @@ enum Cmd {
         /// Also compare other plugins' settings (data.json).
         #[arg(long)]
         plugin_settings: bool,
+        /// Don't count symbolic links in the folder as differences.
+        #[arg(long)]
+        skip_symlinks: bool,
     },
     /// Write the files at a revision into a new folder (for restores).
     Export {
@@ -106,12 +112,22 @@ fn main() -> Result<()> {
             folder,
             device,
             plugin_settings,
-        } => import(&Vault::open(&cli.data)?, &folder, &device, plugin_settings)?,
+            skip_symlinks,
+        } => {
+            let files = vault_files(&folder, plugin_settings, skip_symlinks)?;
+            import(&Vault::open(&cli.data)?, &folder, &device, files)?
+        }
         Cmd::Verify {
             folder,
             rev,
             plugin_settings,
-        } => verify(&Vault::open(&cli.data)?, &folder, &rev, plugin_settings)?,
+            skip_symlinks,
+        } => verify(
+            &Vault::open(&cli.data)?,
+            &rev,
+            plugin_settings,
+            vault_files(&folder, plugin_settings, skip_symlinks)?,
+        )?,
         Cmd::Export { dest, rev } => {
             if dest.exists() && std::fs::read_dir(&dest)?.next().is_some() {
                 bail!("{} is not empty", dest.display());
@@ -144,28 +160,82 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Files of a vault folder that vaultd should hold, as relative paths.
-fn vault_files(folder: &Path, plugin_settings: bool) -> Result<BTreeMap<String, PathBuf>> {
-    fn walk(root: &Path, dir: &Path, ps: bool, out: &mut BTreeMap<String, PathBuf>) -> Result<()> {
+/// Files of a vault folder that vaultd should hold, by the path the server
+/// stores them under. Prints what is renamed or left out.
+fn vault_files(
+    folder: &Path,
+    plugin_settings: bool,
+    skip_symlinks: bool,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut w = Walk {
+        root: folder,
+        plugin_settings,
+        files: BTreeMap::new(),
+        renamed: vec![],
+        links: vec![],
+        seen: BTreeMap::new(),
+    };
+    w.dir(folder)?;
+    for (from, to) in &w.renamed {
+        println!("stored as {to:?} (as Obsidian shows it): {from:?}");
+    }
+    for l in &w.links {
+        println!("symbolic link, not followed: {l}");
+    }
+    if !w.links.is_empty() && !skip_symlinks {
+        bail!(
+            "{} symbolic links would be left out; replace them with the real files, or pass --skip-symlinks",
+            w.links.len()
+        );
+    }
+    Ok(w.files)
+}
+
+struct Walk<'a> {
+    root: &'a Path,
+    plugin_settings: bool,
+    files: BTreeMap<String, PathBuf>,
+    renamed: Vec<(String, String)>,
+    links: Vec<String>,
+    /// Folded path -> file, to find names that differ only in case.
+    seen: BTreeMap<String, PathBuf>,
+}
+
+impl Walk<'_> {
+    fn dir(&mut self, dir: &Path) -> Result<()> {
         for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
             let e = e?;
             let p = e.path();
-            let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-            if skip(&rel, ps) {
+            let raw = p
+                .strip_prefix(self.root)?
+                .to_str()
+                .with_context(|| format!("{} is not valid UTF-8; rename it", p.display()))?
+                .to_string();
+            let rel = paths::canonical(&raw);
+            if skip(&rel, self.plugin_settings) {
                 continue;
             }
             let ft = e.file_type()?;
             if ft.is_dir() {
-                walk(root, &p, ps, out)?;
+                self.dir(&p)?;
             } else if ft.is_file() {
-                out.insert(rel, p);
+                self.files.insert(rel.clone(), p.clone());
+                if let Some(other) = self.seen.insert(paths::fold(&rel), p.clone()) {
+                    bail!(
+                        "{} and {} have the same name to a phone or a Mac; rename one",
+                        other.display(),
+                        p.display()
+                    );
+                }
+                if rel != raw {
+                    self.renamed.push((raw, rel));
+                }
+            } else if ft.is_symlink() {
+                self.links.push(raw);
             }
         }
         Ok(())
     }
-    let mut out = BTreeMap::new();
-    walk(folder, folder, plugin_settings, &mut out)?;
-    Ok(out)
 }
 
 /// The same default ignore rules the plugin uses (plugin/src/core/ignore.ts).
@@ -196,12 +266,17 @@ fn skip(rel: &str, plugin_settings: bool) -> bool {
             | ".obsidian/workspace-mobile.json"
             | ".obsidian/workspaces.json"
             | ".obsidian/cache"
+            | ".obsidian/community-plugins.json"
     ) || rel == ".obsidian/plugins/vaultsync"
         || rel.starts_with(".obsidian/plugins/vaultsync/")
 }
 
-fn import(vault: &Vault, folder: &Path, device: &str, plugin_settings: bool) -> Result<()> {
-    let files = vault_files(folder, plugin_settings)?;
+fn import(
+    vault: &Vault,
+    folder: &Path,
+    device: &str,
+    files: BTreeMap<String, PathBuf>,
+) -> Result<()> {
     let tree = vault.tree()?;
     let mut changes = Vec::new();
     for (rel, path) in &files {
@@ -228,21 +303,39 @@ fn import(vault: &Vault, folder: &Path, device: &str, plugin_settings: bool) -> 
     let resp = vault
         .apply(device, &req, true)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let mut left_out = 0;
+    for r in &resp.results {
+        if r.status == Status::Blocked {
+            left_out += 1;
+            println!(
+                "NOT IMPORTED {}: {}",
+                r.path,
+                r.reason.as_deref().unwrap_or("")
+            );
+        }
+    }
     let lfs = resp.results.iter().filter(|r| r.lfs.is_some()).count();
     println!(
         "Imported {} files ({lfs} in LFS). Head is now {}.",
-        files.len(),
+        files.len() - left_out,
         resp.head.unwrap_or_default()
     );
+    if left_out > 0 {
+        bail!("{left_out} files were not imported (listed above)");
+    }
     println!("Run `vaultctl verify {}` to compare.", folder.display());
     Ok(())
 }
 
-fn verify(vault: &Vault, folder: &Path, rev: &str, plugin_settings: bool) -> Result<()> {
+fn verify(
+    vault: &Vault,
+    rev: &str,
+    plugin_settings: bool,
+    local: BTreeMap<String, PathBuf>,
+) -> Result<()> {
     let tmp = tempfile_dir()?;
     vault.export(rev, &tmp)?;
-    let server = vault_files(&tmp, plugin_settings)?;
-    let local = vault_files(folder, plugin_settings)?;
+    let server = vault_files(&tmp, plugin_settings, false)?;
     let mut bad = 0;
     for (rel, p) in &local {
         match server.get(rel) {
@@ -404,4 +497,34 @@ fn quarantine(vault: &Vault, cmd: QuarantineCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod walk_tests {
+    use super::*;
+
+    #[test]
+    fn names_are_stored_as_obsidian_shows_them() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("shot 1\u{202f}PM.png"), "x").unwrap();
+        std::fs::create_dir(d.path().join(".obsidian")).unwrap();
+        for f in ["app.json", "community-plugins.json"] {
+            std::fs::write(d.path().join(".obsidian").join(f), "{}").unwrap();
+        }
+        let files = vault_files(d.path(), false, false).unwrap();
+        let names: Vec<_> = files.keys().map(String::as_str).collect();
+        assert_eq!(names, [".obsidian/app.json", "shot 1 PM.png"]);
+    }
+
+    #[test]
+    fn symlinks_and_equal_names_stop_an_import() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a b.md"), "x").unwrap();
+        std::os::unix::fs::symlink("/nowhere", d.path().join("link.md")).unwrap();
+        assert!(vault_files(d.path(), false, false).is_err());
+        assert_eq!(vault_files(d.path(), false, true).unwrap().len(), 1);
+        // Another file to the disk, the same name to Obsidian.
+        std::fs::write(d.path().join("A\u{a0}b.md"), "y").unwrap();
+        assert!(vault_files(d.path(), false, true).is_err());
+    }
 }
