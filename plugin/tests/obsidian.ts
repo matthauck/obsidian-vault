@@ -76,15 +76,24 @@ export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
     remove: async (p: string) => { fs.unlinkSync(full(p)); },
     rmdir: async (p: string) => { fs.rmdirSync(full(p)); },
   };
+  // The text Obsidian keeps in memory, which editors are given. A write drops
+  // or replaces it only after the dates were set.
+  const memory = new Map<string, string>();
+  const listeners: ((f: TFile) => void)[] = [];
   const vault = {
+    cachedRead: async (f: TFile) => {
+      if (!memory.has(f.path)) memory.set(f.path, fs.readFileSync(full(f.path), "utf8"));
+      return memory.get(f.path) as string;
+    },
+    trigger: (_: string, f: TFile) => listeners.forEach((l) => l(f)),
     configDir: ".obsidian", adapter,
     getFiles: () => [...index()].filter(([p, e]) => e.type === "file" && !hidden(p)).map(([p, e]) => Object.assign(new TFile(), { path: p, stat: { size: e.size, mtime: e.mtime, ctime: e.ctime } })),
     getAbstractFileByPath: (p: string) => { const e = index().get(p); return e && !hidden(p) ? Object.assign(e.type === "file" ? new TFile() : new TFolder(), { path: p, stat: { size: e.size, mtime: e.mtime, ctime: e.ctime } }) : null; },
     readBinary: (f: TFile) => adapter.readBinary(f.path),
-    modifyBinary: (f: TFile, d: ArrayBuffer, o?: Opts) => adapter.writeBinary(f.path, d, o),
+    modifyBinary: (f: TFile, d: ArrayBuffer, o?: Opts) => adapter.writeBinary(f.path, d, o).then(() => { memory.delete(f.path); }),
     createBinary: async (p: string, d: ArrayBuffer, o?: Opts) => { p = normalizePath(p); if (await adapter.exists(p)) throw new Error("File already exists."); await adapter.writeBinary(p, d, o); },
     createFolder: async (p: string) => { if (await adapter.exists(p)) throw new Error("Folder already exists."); await adapter.mkdir(p); },
-    process: (f: TFile, fn: (s: string) => string, o?: Opts) => adapter.process(f.path, fn, o),
+    process: (f: TFile, fn: (s: string) => string, o?: Opts) => adapter.process(f.path, fn, o).then((s) => { memory.set(f.path, s); return s; }),
     trash: async (f: TFile) => trash(f.path),
   };
   // What a user does, by raw path:
@@ -96,5 +105,5 @@ export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
     ls: () => [...index()].filter(([p, e]) => e.type === "file" && !p.startsWith(".trash")).map(([, e]) => e.real).sort(),
     rmdirIfEmpty: (p: string) => { try { fs.rmdirSync(P.join(root, p)); } catch {} },
   };
-  return { app: { vault }, root, user, hooks };
+  return { app: { vault }, root, user, hooks, listeners };
 }

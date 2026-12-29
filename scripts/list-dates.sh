@@ -7,4 +7,4 @@
 set -eu
 [ $# -eq 1 ] && [ -d "$1" ] || { echo "usage: list-dates.sh <vault> > dates.tsv" >&2; exit 2; }
 cd "$1"
-exec find . -type f -exec /usr/bin/stat -f '%B%t%m%t%N' {} +
+exec find . -type f -exec /usr/bin/stat -f '%FB%t%Fm%t%N' {} +

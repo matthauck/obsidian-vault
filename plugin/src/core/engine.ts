@@ -18,7 +18,7 @@ import { gitBlobSha1, sha256Hex } from "./hash";
 import { canonical, invalidPath } from "./ignore";
 import { OfflineError, ServerError } from "./http";
 import { PROTOCOL_VERSION, type ChangesResponse, type FileDates, type KnownDates, type PushChange, type PushResponse } from "./protocol";
-import { emptyState, type FileRecord, type RemoteFile, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
+import { emptyState, type FileRecord, type FileStat, type RemoteFile, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
 
 export { OfflineError, ServerError };
 
@@ -264,6 +264,7 @@ export class SyncEngine {
       files.map((f) => f.path),
     );
     const synced = new Map([...this.onDisk].map(([s, disk]) => [disk, s]));
+    const alike = this.lookAlikes(st, files, synced);
     for (const f of files) {
       const path = synced.get(f.path) ?? f.path;
       const invalid = invalidPath(path);
@@ -275,8 +276,9 @@ export class SyncEngine {
       const rec = st.files[path];
       const cached = this.hashCache.get(path);
       let sha: string;
-      if (rec && rec.size === f.size && rec.mtime === f.mtime) sha = rec.sha256;
-      else if (cached && cached.size === f.size && cached.mtime === f.mtime) sha = cached.sha256;
+      const unique = !alike.has(stamp(f));
+      if (unique && rec && rec.size === f.size && rec.mtime === f.mtime) sha = rec.sha256;
+      else if (unique && cached && cached.size === f.size && cached.mtime === f.mtime) sha = cached.sha256;
       else {
         try {
           sha = await sha256Hex(await this.fs.read(f.path));
@@ -301,6 +303,26 @@ export class SyncEngine {
       scan.set(path, { size: f.size, mtime: f.mtime, ctime: f.ctime, sha256: sha });
     }
     return scan;
+  }
+
+  /**
+   * Size and time tell whether a file changed, but not when another file has
+   * the same: that one may have been moved here outside Obsidian. Files that
+   * a script or an unzip made can share a time, now that dates are kept.
+   */
+  private lookAlikes(st: SyncState, files: FileStat[], synced: Map<string, string>): Set<string> {
+    const owner = new Map<string, string>();
+    const alike = new Set<string>();
+    const see = (path: string, f: { size: number; mtime: number }) => {
+      const k = stamp(f);
+      const o = owner.get(k);
+      if (o === undefined) owner.set(k, path);
+      else if (o !== path) alike.add(k);
+    };
+    for (const f of files) see(synced.get(f.path) ?? f.path, f);
+    for (const [p, rec] of Object.entries(st.files)) if (rec.size >= 0) see(p, rec);
+    for (const [p, c] of this.hashCache) see(p, c);
+    return alike;
   }
 
   /**
@@ -771,3 +793,5 @@ function addRename(st: SyncState, from: string, to: string) {
     st.renames.push({ from, to });
   }
 }
+
+const stamp = (f: { size: number; mtime: number }) => `${f.size} ${f.mtime}`;

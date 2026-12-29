@@ -179,3 +179,68 @@ async fn devices_fill_in_only_what_the_server_lacks() {
     let kept = std::fs::read_to_string(f.vault.layout.dates()).unwrap();
     assert!(!kept.contains("gone.md"));
 }
+
+#[tokio::test]
+async fn an_edit_that_lands_on_another_name_keeps_the_creation_date() {
+    let f = fixture();
+    f.put("a.md", None, "one\n", 2000, 1000).await;
+    let base = f.blob("a.md");
+    f.push(
+        json!({"op": "rename", "from": "a.md", "path": "b.md", "base": base}),
+        "one\n",
+    )
+    .await;
+    f.put("a.md", Some(&base), "one\ntwo\n", 9000, 8000).await;
+    assert_eq!(f.dates("b.md").await, (Some(9000), Some(1000)));
+    f.put("Trips/x.md", None, "x\n", 2000, 1000).await;
+    let base = f.blob("Trips/x.md");
+    f.put("trips/x.md", Some(&base), "x2\n", 9000, 8000).await;
+    assert_eq!(f.dates("Trips/x.md").await, (Some(9000), Some(1000)));
+}
+
+#[tokio::test]
+async fn nonsense_for_a_date_does_not_refuse_the_push() {
+    let f = fixture();
+    let start = now();
+    for (i, odd) in [
+        "1.5",
+        "1e300",
+        "\"x\"",
+        "null",
+        "99999999999999999999",
+        "[]",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = format!("{i}.md");
+        let odd: Value = serde_json::from_str(odd).unwrap();
+        f.push(
+            json!({"op": "upsert", "path": p, "base": null, "mtime": odd, "ctime": odd}),
+            "a\n",
+        )
+        .await;
+        let (m, c) = f.dates(&p).await;
+        assert!(m.unwrap() >= start && c.is_none(), "{odd}");
+    }
+}
+
+#[tokio::test]
+async fn dates_that_cannot_be_read_for_a_moment_are_not_replaced() {
+    let f = fixture();
+    f.put("a.md", None, "a\n", 2000, 1000).await;
+    let (path, away) = (
+        f.vault.layout.dates(),
+        f.vault.layout.dates().with_extension("x"),
+    );
+    // A folder can't be read as a file, whoever runs this.
+    std::fs::rename(&path, &away).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    f.put("b.md", None, "b\n", 2000, 1000).await;
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&away, &path).unwrap();
+    assert_eq!(f.dates("a.md").await, (Some(2000), Some(1000)));
+    std::fs::write(&path, "{ damaged").unwrap();
+    f.put("c.md", None, "c\n", 2000, 1000).await;
+    assert!(path.with_extension("json.bad").exists());
+}

@@ -300,17 +300,21 @@ fn file_dates(path: &Path) -> Result<FileDates> {
 }
 
 /// Reads what scripts/list-dates.sh wrote: `created TAB changed TAB ./path`,
-/// in seconds.
+/// in seconds. Other lines are left out (a name with a line break in, say,
+/// the trash); `import` tells if that leaves a file without dates.
 fn read_dates(list: &Path) -> Result<BTreeMap<String, FileDates>> {
     let text =
         std::fs::read_to_string(list).with_context(|| format!("reading {}", list.display()))?;
     let mut out = BTreeMap::new();
-    for (i, line) in text.lines().enumerate() {
+    for line in text.split('\n') {
         let mut parts = line.splitn(3, '\t');
-        let mut time = || parts.next()?.parse::<i64>().ok()?.checked_mul(1000);
+        let mut time = || {
+            let s = parts.next()?.parse::<f64>().ok()?;
+            s.is_finite().then(|| (s * 1000.0).round() as i64)
+        };
         let (ctime, mtime) = (time(), time());
         let (Some(ctime), Some(mtime), Some(path)) = (ctime, mtime, parts.next()) else {
-            bail!("{}, line {}: not a list of dates", list.display(), i + 1);
+            continue;
         };
         out.insert(
             paths::canonical(path.strip_prefix("./").unwrap_or(path)),
@@ -330,6 +334,9 @@ fn import(
     files: BTreeMap<String, PathBuf>,
     dates: Option<BTreeMap<String, FileDates>>,
 ) -> Result<()> {
+    for rel in files.keys() {
+        paths::validate(rel).map_err(|e| anyhow::anyhow!(e.0))?;
+    }
     if let Some(d) = &dates {
         let without: Vec<_> = files.keys().filter(|p| !d.contains_key(*p)).collect();
         if !without.is_empty() {
@@ -345,7 +352,6 @@ fn import(
     let tree = vault.tree()?;
     let mut changes = Vec::new();
     for (rel, path) in &files {
-        paths::validate(rel).map_err(|e| anyhow::anyhow!(e.0))?;
         let (sha256, size) = vault.stage_upload_file(path)?;
         changes.push(PushChange::Upsert {
             path: rel.clone(),
@@ -599,17 +605,20 @@ mod walk_tests {
     }
 
     #[test]
-    fn a_list_of_dates_is_read_whole_or_not_at_all() {
+    fn a_list_of_dates_is_read() {
         let d = tempfile::tempdir().unwrap();
         let list = d.path().join("dates.tsv");
-        std::fs::write(&list, "10\t20\t./a\tb.md\n0\t30\t./shot 1\u{202f}PM.png\n").unwrap();
+        std::fs::write(
+            &list,
+            "10.5\t20\t./a\tb.md\n0\t30\t./shot 1\u{202f}PM.png\n",
+        )
+        .unwrap();
         let dates = read_dates(&list).unwrap();
-        assert_eq!(dates["a\tb.md"].ctime, Some(10_000));
+        assert_eq!(dates["a\tb.md"].ctime, Some(10_500));
         assert_eq!(dates["a\tb.md"].mtime, Some(20_000));
         assert_eq!(dates["shot 1 PM.png"].mtime, Some(30_000));
-        for bad in ["10\t20\n", "x\t20\ta.md\n", "10\t20\ta.md\nb.md\n"] {
-            std::fs::write(&list, bad).unwrap();
-            assert!(read_dates(&list).is_err(), "{bad:?}");
-        }
+        std::fs::write(&list, "10\t20\nx\t20\ta.md\n1\t2\t./Icon\r\nb.md\n").unwrap();
+        let names: Vec<_> = read_dates(&list).unwrap().into_keys().collect();
+        assert_eq!(names, ["Icon\r"]);
     }
 }

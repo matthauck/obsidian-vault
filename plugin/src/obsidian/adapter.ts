@@ -84,7 +84,7 @@ export class ObsidianFs implements VaultFs {
     if (expect === null) {
       if (await adapter.exists(path)) return null;
       const opts = options(dates);
-      await this.dated(path, data, dates, async () => {
+      await this.dated(path, null, data, dates, async () => {
         if (this.inConfig(path)) await adapter.writeBinary(path, data, opts);
         else await this.app.vault.createBinary(path, data, opts); // (throws if it exists)
       });
@@ -97,12 +97,19 @@ export class ObsidianFs implements VaultFs {
   }
 
   /** Obsidian sets the dates after writing. If only that fails, the file is
-   *  there all the same. */
-  private async dated(path: string, data: ArrayBuffer, dates: FileDates, write: () => Promise<void>) {
+   *  there all the same. But then Obsidian still has the old text in memory,
+   *  and an open editor was given that; it would later save it over the new. */
+  private async dated(path: string, file: TFile | null, data: ArrayBuffer, dates: FileDates, write: () => Promise<void>) {
     try {
       await write();
     } catch (e) {
       if (!dates.mtime && !dates.ctime) throw e;
+      if (file) {
+        const { vault } = this.app;
+        // Changes nothing, but makes Obsidian remember what is on disk.
+        if (asText(data) !== null) await vault.process(file, (now) => now);
+        vault.trigger("modify", file); // the editor reads it again
+      }
       const now = await this.app.vault.adapter.readBinary(path).catch(() => null);
       if (!now || !equal(now, data)) throw e;
     }
@@ -134,7 +141,7 @@ export class ObsidianFs implements VaultFs {
         same = noBom(now) === noBom(before);
         return same ? after : now;
       };
-      await this.dated(path, data, dates, async () => {
+      await this.dated(path, file, data, dates, async () => {
         if (file) await vault.process(file, swap, opts);
         else await vault.adapter.process(path, swap, opts);
       });
@@ -143,7 +150,7 @@ export class ObsidianFs implements VaultFs {
     if (expect !== "unchecked") {
       if (!equal(await this.read(path), expect)) return false;
     }
-    await this.dated(path, data, dates, async () => {
+    await this.dated(path, file, data, dates, async () => {
       if (file) await vault.modifyBinary(file, data, opts);
       else await vault.adapter.writeBinary(path, data, opts);
     });

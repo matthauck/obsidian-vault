@@ -1,7 +1,7 @@
 // When notes were created and changed: carried along for sorting, through the
 // real adapter on a real folder. Never a reason to lose or overwrite text.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { Server } from "./helpers";
@@ -164,5 +164,43 @@ it.runIf(process.platform === "darwin")("the list made on the Mac is what import
   mac.u.set("d/a b.md", "x");
   setTime(mac, "d/a b.md", T);
   const out = execFileSync(resolve(import.meta.dirname, "../../scripts/list-dates.sh"), [mac.a.root], { encoding: "utf8" });
-  expect(out).toBe(`${T / 1000}\t${T / 1000}\t./d/a b.md\n`);
+  expect(out).toMatch(/^[\d.]+\t[\d.]+\t\.\/d\/a b\.md\n$/);
+  expect(out.split("\t").slice(0, 2).map(Number)).toEqual([T / 1000, T / 1000]);
+});
+
+it("a file moved over another of equal size and date, outside Obsidian, is noticed", async () => {
+  const content = { "a.md": "AAAA\n", "b.md": "BBBB\n", "c.md": "CCCC\n" };
+  for (const [p, t] of Object.entries(content)) {
+    mac.u.set(p, t);
+    setTime(mac, p, T);
+  }
+  await settle();
+  const at = (p: string) => join(mac.a.root, p);
+  rmSync(at("a.md"));
+  renameSync(at("b.md"), at("a.md"));
+  await settle();
+  expect(phone.u.ls()).toEqual(["a.md", "c.md"]);
+  expect(phone.u.get("a.md")).toBe("BBBB\n");
+  // Two that swapped names.
+  renameSync(at("a.md"), at("x"));
+  renameSync(at("c.md"), at("a.md"));
+  renameSync(at("x"), at("c.md"));
+  await settle();
+  for (const d of [mac, phone]) expect([d.u.get("a.md"), d.u.get("c.md")]).toEqual(["CCCC\n", "BBBB\n"]);
+});
+
+it("where dates can't be set, an open editor still gets the new text", async () => {
+  mac.u.set("a.md", "one\n");
+  mac.u.set("p.png", "\xff");
+  await settle();
+  const { vault } = phone.a.app;
+  const file = vault.getAbstractFileByPath("a.md") as never;
+  expect(await vault.cachedRead(file)).toBe("one\n");
+  const shown: Promise<string>[] = [];
+  phone.a.listeners.push((f) => shown.push(vault.cachedRead(f)));
+  phone.a.hooks.datesFail = true;
+  mac.u.set("a.md", "two!\n");
+  await mac.sync();
+  await phone.sync();
+  expect(await shown.at(-1)).toBe("two!\n");
 });

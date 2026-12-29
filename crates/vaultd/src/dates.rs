@@ -40,14 +40,29 @@ fn oldest(dates: impl IntoIterator<Item = Option<i64>>) -> Option<i64> {
 }
 
 impl Dates {
-    /// Never fails: a damaged file means that dates start over.
+    /// Never fails: without them, files are listed without dates.
     pub fn load(layout: &Layout) -> Self {
         store::read_json(&layout.dates())
             .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "the file dates can't be read; starting over");
+                tracing::warn!(error = %e, "the file dates can't be read");
                 None
             })
             .unwrap_or_default()
+    }
+
+    /// To change and save. A damaged file is put aside and dates start over;
+    /// one that can't be read just now is left alone.
+    fn load_to_change(layout: &Layout) -> Result<Self> {
+        let path = layout.dates();
+        match store::read_json(&path) {
+            Ok(d) => Ok(d.unwrap_or_default()),
+            Err(e) if e.downcast_ref::<serde_json::Error>().is_some() => {
+                tracing::warn!(error = %e, "the file dates are damaged; starting over");
+                std::fs::rename(&path, path.with_extension("json.bad"))?;
+                Ok(Self::default())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn save(&self, layout: &Layout) -> Result<()> {
@@ -123,11 +138,16 @@ impl Dates {
                 Some(s) => (sane(s.dates.ctime), s.from.unwrap_or(s.path)),
                 None => (None, path.as_str()),
             };
+            // An edit can land on the name the file has by now.
+            let here = match source {
+                Some(s) if s.from.is_some() => None,
+                _ => created(path).filter(|_| before.contains_key(path)),
+            };
             let entry = Entry {
                 blob: e.oid.clone(),
                 // Merged just now, or sent without a date.
                 mtime: exact.and_then(|s| sane(s.dates.mtime)).or(Some(now())),
-                ctime: oldest([sent_ctime, created(was)]),
+                ctime: oldest([sent_ctime, created(was), here]),
             };
             debug_assert_eq!(exact.map_or(e.oid.as_str(), |s| s.blob), e.oid);
             self.0.insert(path.clone(), entry);
@@ -144,13 +164,16 @@ pub fn record(
     req: &PushRequest,
     results: &[PushResult],
 ) {
-    let old = Dates::load(layout);
-    let mut new = old.clone();
-    new.record(before, after, req, results);
-    if new != old {
-        if let Err(e) = new.save(layout) {
-            tracing::warn!(error = %e, "the file dates can't be saved");
+    let saved = Dates::load_to_change(layout).and_then(|old| {
+        let mut new = old.clone();
+        new.record(before, after, req, results);
+        if new != old {
+            new.save(layout)?;
         }
+        Ok(())
+    });
+    if let Err(e) = saved {
+        tracing::warn!(error = %e, "the file dates can't be saved");
     }
 }
 
@@ -161,7 +184,7 @@ pub fn fill(
     tree: &Tree,
     known: &[vaultd_core::protocol::KnownDates],
 ) -> Result<()> {
-    let old = Dates::load(layout);
+    let old = Dates::load_to_change(layout)?;
     let mut new = old.clone();
     for k in known {
         if tree.get(&k.path).map(|e| &e.oid) != Some(&k.blob)
