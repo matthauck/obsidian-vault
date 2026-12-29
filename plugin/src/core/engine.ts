@@ -18,7 +18,7 @@ import { gitBlobSha1, sha256Hex } from "./hash";
 import { canonical, invalidPath } from "./ignore";
 import { OfflineError, ServerError } from "./http";
 import { PROTOCOL_VERSION, type ChangesResponse, type FileDates, type KnownDates, type PushChange, type PushResponse } from "./protocol";
-import { emptyState, type FileRecord, type RemoteFile, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
+import { emptyState, type FileRecord, type FileStat, type RemoteFile, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
 
 export { OfflineError, ServerError };
 
@@ -147,7 +147,7 @@ export class SyncEngine {
     const st = await this.loadState();
     const fresh = emptyState();
     fresh.serverId = st.serverId;
-    fresh.writing = st.writing;
+    fresh.writing = alone(st.writing);
     this.state = fresh;
     this.hashCache.clear();
     await this.store.save(fresh);
@@ -236,7 +236,9 @@ export class SyncEngine {
     st.files = {};
     st.todo = {};
     st.renames = [];
+    st.writing = alone(st.writing);
     delete st.inflight;
+    delete st.ahead;
   }
 
   /**
@@ -275,6 +277,7 @@ export class SyncEngine {
     const synced = new Map([...this.onDisk].map(([s, disk]) => [disk, s]));
     const listed = new Set(files.map((f) => synced.get(f.path) ?? f.path));
     const alike = this.lookAlikes(st, listed);
+    let allRead = true;
     for (const f of files) {
       const path = synced.get(f.path) ?? f.path;
       const invalid = invalidPath(path);
@@ -295,6 +298,7 @@ export class SyncEngine {
         } catch (e) {
           if (!(await this.fs.stat(f.path))) continue; // deleted meanwhile
           // There but unreadable: that is not a delete.
+          allRead = false;
           addProblem(report, path, `can't be read here (${message(e)})`);
           this.untouchable.add(path);
           continue;
@@ -313,6 +317,7 @@ export class SyncEngine {
       }
       scan.set(path, { size: f.size, mtime: f.mtime, ctime: f.ctime, sha256: sha });
     }
+    if (!allRead) return scan;
     // What files that are gone looked like has served its purpose now.
     for (const p of [...this.hashCache.keys()]) if (!listed.has(p)) this.hashCache.delete(p);
     this.gone = new Set(Object.keys(st.files).filter((p) => st.files[p].check && !listed.has(p)));
@@ -377,8 +382,14 @@ export class SyncEngine {
   /** Learns what changed on the server since `since` (null: everything), and
    *  applies what can be applied. */
   private async pull(st: SyncState, scan: Scan, since: string | null, report: SyncReport) {
-    const resp = await this.t.changes(since);
-    if (since !== null && resp.full) {
+    let resp = await this.t.changes(since);
+    if (since !== null && !resp.full) {
+      // A change of ours that another device has undone already is none
+      // between `since` and now, but it is one to us.
+      const listed = new Set(resp.changes.map((ch) => ch.path));
+      const undone = Object.entries(st.ahead ?? {}).some(([p, was]) => !listed.has(p) && known(st, p) !== was);
+      if (undone) resp = await this.t.changes(null);
+    } else if (since !== null) {
       // The server doesn't know the commit we synced to: it was restored
       // from an older backup. What we have may be newer, so nothing here may
       // be overwritten or removed; compare everything instead.
@@ -397,14 +408,19 @@ export class SyncEngine {
         throw new StoppedError(`the server's file list would remove ${gone.length} files here; stopping to be safe`);
       }
       for (const path of gone) news[path] = { blob: null };
+      // (New files of which the writing failed have no record yet.)
+      for (const [p, w] of Object.entries(st.writing ?? {})) if (!w.alone) news[p] ??= { blob: null };
       st.todo = {};
     }
     const changed = resp.full || st.head !== resp.head || !!st.inflight;
     Object.assign(st.todo, news);
     st.head = resp.head;
     delete st.inflight; // its outcome is in `files` now (see applyResults)
+    delete st.ahead;
     for (const [path, want] of Object.entries(st.todo)) {
-      if (this.opts.isIgnored(path) || (st.files[path]?.blob ?? null) === want.blob) delete st.todo[path];
+      // A file that is still to be completed will then have another version.
+      const same = !st.writing?.[path] && (st.files[path]?.blob ?? null) === want.blob;
+      if (same || this.opts.isIgnored(path)) delete st.todo[path];
     }
     if (changed) await this.store.save(st);
 
@@ -542,6 +558,7 @@ export class SyncEngine {
       if ((await sha256Hex(data.slice(0, loc.size))) !== loc.sha256) return false;
       return await this.write(st, scan, path, want, data);
     } catch (e) {
+      if (isGone(e)) return false; // nothing to complete it with
       this.leaveAlone(scan, path); // it may be torn; it isn't sent until that is known
       throw e;
     }
@@ -570,10 +587,10 @@ export class SyncEngine {
         }
         if (!(await this.write(st, scan, path, want, data))) this.leaveAlone(scan, path);
         // Starting over, nothing here may count as older than the server's.
-        else if (st.head === null) delete st.files[path];
+        else if (want.alone) delete st.files[path];
       } catch (e) {
         if (stopsSync(e)) throw e;
-        if (e instanceof ServerError && e.status === 404) {
+        if (isGone(e)) {
           done(); // the server doesn't have that version any more
           continue;
         }
@@ -601,13 +618,6 @@ export class SyncEngine {
   private async write(st: SyncState, scan: Scan, path: string, want: RemoteFile, data: ArrayBuffer): Promise<boolean> {
     const loc = scan.get(path);
     const disk = this.disk(path);
-    const writing = (st.writing ??= {});
-    if (loc && data.byteLength > PIECE) {
-      // Also if we are killed. (Smaller ones, and new ones, only matter if
-      // writing fails: saving the state for each would take too long.)
-      writing[path] = { ...want, size: data.byteLength };
-      await this.store.save(st);
-    }
     let expect: ArrayBuffer | null | "unchecked" = null;
     if (loc && loc.size >= BIG) {
       if (!(await this.unchangedSinceScan(path, scan))) return false;
@@ -617,10 +627,29 @@ export class SyncEngine {
       expect = await this.fs.read(disk);
       if ((await sha256Hex(expect)) !== loc.sha256) return false;
     }
+    const writing = (st.writing ??= {});
+    writing[path] = { ...want, size: data.byteLength };
+    if (loc && data.byteLength > PIECE) {
+      // In case we are killed. (For smaller files, and new ones, it is only
+      // saved if writing fails: doing it for each would take too long.)
+      await this.store.save(st);
+      if (expect === "unchecked" && !(await this.unchangedSinceScan(path, scan))) {
+        delete writing[path];
+        return false;
+      }
+    }
     this.goOn();
     this.opts.onLocalWrite?.(disk);
-    writing[path] = { ...want, size: data.byteLength };
-    const stat = await this.fs.write(disk, data, expect, { mtime: want.mtime, ctime: want.ctime });
+    let stat: FileStat | null;
+    try {
+      stat = await this.fs.write(disk, data, expect, { mtime: want.mtime, ctime: want.ctime });
+    } catch (e) {
+      // If nothing was written, the file is still whole.
+      const whole = loc?.sha256 === st.files[path]?.sha256;
+      if (whole && (await this.unchangedSinceScan(path, scan).catch(() => false))) delete writing[path];
+      else await this.store.save(st).catch(() => {});
+      throw e;
+    }
     delete writing[path];
     if (!stat) return false;
     const sha256 = await sha256Hex(data);
@@ -637,6 +666,7 @@ export class SyncEngine {
     }
     scan.set(path, { size: stat.size, mtime: stat.mtime, ctime: stat.ctime, sha256 });
     this.hashCache.delete(path);
+    this.gone.delete(path);
     return true;
   }
 
@@ -814,6 +844,8 @@ export class SyncEngine {
       if (r.status === "marked") report.marked.push(r.path);
       const mine = sent.get(r.path);
       if (mine === undefined) continue; // new to us; the pull brings it
+      const ahead = (st.ahead ??= {});
+      if (!(r.path in ahead)) ahead[r.path] = known(st, r.path);
       const blob = r.accepted ? r.blob : r.sent;
       // Stored under another name: here it goes, and that one comes.
       if (r.status === "moved") st.todo[r.path] = { blob: null };
@@ -828,6 +860,15 @@ export class SyncEngine {
 }
 
 const IN_THE_WAY = "something else with this name is on this device, maybe an empty folder; rename or remove it";
+
+/** The server's version of a file, as far as is known here. */
+const known = (st: SyncState, path: string) => (st.todo[path] ?? st.files[path])?.blob ?? null;
+
+/** The server doesn't have (any more) what was asked for. */
+const isGone = (e: unknown) => e instanceof ServerError && e.status === 404;
+
+const alone = (writing: SyncState["writing"]) =>
+  writing && Object.fromEntries(Object.entries(writing).map(([p, w]) => [p, { ...w, alone: true }]));
 
 /** Errors that end the sync, as opposed to a problem with one file. */
 function stopsSync(e: unknown): boolean {

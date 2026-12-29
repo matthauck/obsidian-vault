@@ -1,9 +1,9 @@
 // Random runs with files of equal size and few dates, moved, copied and
 // swapped in and outside Obsidian, with restarts, lost connections and writes
-// that stop halfway. FROM, N and STEPS choose the runs.
+// that stop halfway, failing downloads, and texts put back to what they were. FROM, N and STEPS choose the runs.
 import { expect, it } from "vitest";
 import * as fs from "node:fs"; import { join } from "node:path"; import { execFileSync } from "node:child_process";
-import { OfflineError } from "../src/core/http";
+import { OfflineError, ServerError } from "../src/core/http";
 import { Server } from "./helpers"; import { ObsDevice } from "./obsdev";
 const FROM = +(process.env.FROM ?? 1), N = +(process.env.N ?? 4), STEPS = +(process.env.STEPS ?? 150);
 const rng = (x: number) => () => { x |= 0; x = (x + 0x6d2b79f5) | 0; let t = Math.imul(x ^ (x >>> 15), 1 | x); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -19,7 +19,7 @@ function tear(d: ObsDevice, part: number, times: number) {
 for (let seed = FROM; seed < FROM + N; seed++) it(`seed ${seed}`, async () => {
   const s = new Server(); const big = ["--max-deletes", "100000", "--max-delete-fraction", "1", "--max-emptied", "100000"]; await s.start(big);
   const devs = ["iPhone", "laptop"].map((n) => new ObsDevice(n, s)); const R = rng(seed); const pick = <T,>(a: T[]) => a[Math.floor(R() * a.length)];
-  const names = ["a.md", "b.md", "c.md", "F/a.md", "F/b.md", "p.bin", "q.bin"]; const ops: string[] = []; const bad: string[] = [];
+  const names = ["a.md", "b.md", "c.md", "F/a.md", "F/b.md", "p.bin", "q.bin"]; const ops: string[] = [], texts: string[] = []; const bad: string[] = [];
   const seen = new Map(devs.map((d) => [d, new Set<string>()])); let tok = 1000; const must = new Set<string>(); let over = 0;
   const at = (d: ObsDevice, p: string) => join(d.a.root, p);
   const st = (d: ObsDevice, p: string) => `${Math.round(fs.statSync(at(d, p)).mtimeMs)} ${fs.readFileSync(at(d, p), "latin1")}`;
@@ -29,7 +29,7 @@ for (let seed = FROM; seed < FROM + N; seed++) it(`seed ${seed}`, async () => {
   for (let i = 0; i < STEPS; i++) {
     use(); const d = pick(devs), files = d.u.ls(), torn = files.some((f) => !d.u.get(f)!.endsWith("\n")); let r = R(); if (torn && r >= 0.27 && r < 0.56) r = 0.9; const p = files.length ? pick(files) : "";
     if (r < 0.15 || !p) { const q = pick(names); if (!files.includes(q)) { d.u.set(q, (q.endsWith("bin") ? "\0" : "-") + `T${++tok}E\n`); time(d, q); ops.push(`${d.name} new ${q} ${st(d, q)}`); } }
-    else if (r < 0.27) { const was = Math.round(fs.statSync(at(d, p)).mtimeMs); d.u.set(p, (p.endsWith("bin") ? "\0" : "-") + `T${++tok}E\n`); time(d, p, was); ops.push(`${d.name} edit ${p} ${st(d, p)}`); }
+    else if (r < 0.27) { const was = Math.round(fs.statSync(at(d, p)).mtimeMs); const back = R() < 0.35 ? texts.filter((t) => t.startsWith("\0") === p.endsWith("bin") && t !== d.u.get(p)) : []; d.u.set(p, back.length ? pick(back.slice(-4)) : (p.endsWith("bin") ? "\0" : "-") + `T${++tok}E\n`); texts.push(d.u.get(p)!); time(d, p, was); ops.push(`${d.name} edit ${p} ${st(d, p)}`); }
     else if (r < 0.30) { d.u.rm(p); ops.push(`${d.name} rm ${p}`); }
     else if (r < 0.33) { const q = pick(names); if (!files.includes(q)) { fs.mkdirSync(join(at(d, q), ".."), { recursive: true }); fs.copyFileSync(at(d, p), at(d, q)); const t = fs.statSync(at(d, p)).mtimeMs / 1000; fs.utimesSync(at(d, q), t, t); ops.push(`${d.name} cp ${p} ${q}`); } }
     else if (r < 0.50) { const q = pick(names); if (q !== p && (!files.includes(q) || seen.get(d)!.has(st(d, p)))) { const tell = R() < 0.35; if (files.includes(q)) over++; d.u.mv(p, q); if (tell) d.engine.noteRename(p, q); ops.push(`${d.name} mv ${p} ${q} ${tell ? "app" : "outside"} ${st(d, q)}`); } }
@@ -38,7 +38,8 @@ for (let seed = FROM; seed < FROM + N; seed++) it(`seed ${seed}`, async () => {
     else { const m = R(); d.net.fault = null;
       if (m < 0.15) { let n = Math.floor(R() * 12); d.net.fault = () => { if (n-- === 0) throw new OfflineError("lost"); }; await sync(d, "drop"); d.net.fault = null; if (R() < 0.4) d.connect(s); }
       else if (m < 0.27) { d.killAfterWrite(Math.floor(R() * 2)); const ok = await sync(d, "crash"); d.a.hooks.afterWrite = undefined; if (!ok) d.connect(s); }
-      else if (m < 0.42) { const mend = tear(d, R() * 0.99, 1 + Math.floor(R() * 2)); await sync(d, "torn"); mend(); }
+      else if (m < 0.42) { const mend = tear(d, R() * 0.99, 1 + Math.floor(R() * 2)); const lose = R(); if (lose < 0.2) d.net.fault = (c) => { if (c === "missing") throw new OfflineError("lost"); }; await sync(d, "torn"); mend(); d.net.fault = null; if (R() < 0.4) d.connect(s); }
+      else if (m < 0.57) { d.net.fault = (c, w) => { if (/^download/.test(c) && w === "before" && R() < 0.6) throw new ServerError(500, "internal", "boom"); }; await sync(d, "no downloads"); d.net.fault = null; }
       else await sync(d); }
   }
   for (let k = 0; k < 6; k++) for (const d of devs) if (!(await sync(d, "final"))) bad.push("WEDGED " + ops.at(-1));

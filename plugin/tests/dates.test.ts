@@ -283,3 +283,28 @@ it("another file that takes the place, size and date of one moved away is sent",
   expect(phone.u.get("a.md")).toBe("CCCC\n");
   expect(phone.u.get("b.md")).toBe("AAAA\n");
 });
+
+it("a new file moved over another before it was ever sent is noticed", async () => {
+  mac.u.set("a.md", "AAAA\n");
+  setTime(mac, "a.md", T);
+  await settle();
+  mac.u.set("b.md", "BBBB\n");
+  setTime(mac, "b.md", T);
+  mac.net.loseNext("missing", "before"); // the sync has seen it, but can't send it
+  await expect(mac.sync()).rejects.toThrow();
+  renameSync(join(mac.a.root, "b.md"), join(mac.a.root, "a.md"));
+  await settle();
+  expect(phone.u.ls()).toEqual(["a.md"]);
+  expect(phone.u.get("a.md")).toBe("BBBB\n");
+});
+
+it("a file replaced by one of equal size and date before it was sent isn't stuck", async () => {
+  mac.u.set("a.md", "AAAA\n");
+  setTime(mac, "a.md", T);
+  mac.net.loseNext("missing", "before");
+  await expect(mac.sync()).rejects.toThrow();
+  mac.u.set("a.md", "BBBB\n");
+  setTime(mac, "a.md", T);
+  await settle();
+  expect(phone.u.get("a.md")).toBe("BBBB\n");
+});
