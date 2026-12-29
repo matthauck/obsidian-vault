@@ -1,6 +1,7 @@
 # Publishes the Obsidian plugin as a GitHub release (main.js + manifest.json),
-# which BRAT installs and updates from. Runs on every push to main that
-# changes the plugin, like the Docker image publish.
+# which BRAT installs and updates from. Releases when the plugin changed since
+# the last release, not just in this push: after a failure, the next push that
+# passes the tests releases it, whatever that push touches.
 #
 # Versions: if manifest.json's version has no release yet (you bumped it by
 # hand, e.g. to 0.2.0), that version is released as is. Otherwise the patch
@@ -11,13 +12,6 @@ name: Release plugin
 on:
   push:
     branches: [main]
-    paths:
-      - "plugin/src/**"
-      - "plugin/package.json"
-      - "plugin/package-lock.json"
-      - "plugin/esbuild.config.mjs"
-      - "manifest.json"
-      - ".github/workflows/plugin-release.yml"
   workflow_dispatch: {}
 
 permissions:
@@ -28,7 +22,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  changed:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      plugin: ${{ steps.diff.outputs.plugin }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main # with the version bump of a release that just finished
+          fetch-depth: 0
+      - id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last="$(gh release view --json tagName --jq .tagName || true)"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$last" ] && git diff --quiet "$last" HEAD -- \
+            plugin/src plugin/package.json plugin/package-lock.json plugin/esbuild.config.mjs manifest.json; then
+            echo "::notice::the plugin hasn't changed since $last"
+          else
+            echo "plugin=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: changed
+    if: needs.changed.outputs.plugin
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -81,7 +100,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git commit -am "Release plugin $version"
-            git pull --rebase origin main
+            # If main just moved, this fails and that push's run releases it.
             git push origin HEAD:main
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"

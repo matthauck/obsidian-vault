@@ -60,13 +60,10 @@ Needs git and git-lfs on the machine running vaultd (the image has both).
 
 Pushing to `main` releases what changed, once the tests pass:
 
-- **Plugin:** a GitHub release with `main.js` and `manifest.json`, which BRAT
-  offers as an update. The patch version is bumped in a commit to `main`, so
-  pull before your next change. For a bigger step, set the version in
-  `manifest.json` yourself (e.g. `0.2.0`).
-- **Server:** `ghcr.io/matthauck/obsidian-vault:latest` (amd64), only if the
-  push touches the server. If that build fails and the fix doesn't touch the
-  server, start "Build and publish image" by hand, or the image stays old.
+- **Plugin:** a GitHub release, which BRAT offers as an update. The patch
+  version is bumped in a commit to `main`, so pull before your next change.
+  For a bigger step, set the version in `manifest.json` yourself.
+- **Server:** `ghcr.io/matthauck/obsidian-vault:latest` (amd64).
 
 ## License
 

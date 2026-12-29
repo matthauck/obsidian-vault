@@ -1,23 +1,49 @@
+# Publishes the server image when the server changed since this workflow last
+# succeeded, not just in this push: after a failure, the next push that passes
+# the tests publishes it, whatever that push touches.
 name: Build and publish image
 
 on:
   push:
     branches: [main]
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "Dockerfile"
-      - ".dockerignore"
-      - ".github/workflows/docker-publish.yml"
   workflow_dispatch: {}
 
 permissions:
   contents: read
   packages: write
 
+# One at a time, so an older image can't replace a newer one.
+concurrency:
+  group: image-publish
+  cancel-in-progress: false
+
 jobs:
+  changed:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      server: ${{ steps.diff.outputs.server }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last="$(gh run list --workflow docker-publish.yml --branch main --status success --limit 1 --json headSha --jq '.[0].headSha // ""')"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$last" ] && git diff --quiet "$last" HEAD -- \
+            crates Cargo.toml Cargo.lock Dockerfile .dockerignore .github/workflows/docker-publish.yml; then
+            echo "::notice::the server hasn't changed since ${last:0:7}"
+          else
+            echo "server=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: changed
+    if: needs.changed.outputs.server
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
