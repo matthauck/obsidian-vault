@@ -1,8 +1,9 @@
 // VaultFs, StateStore and HttpClient on top of Obsidian's APIs.
 
-import { requestUrl, TFile, TFolder, type App } from "obsidian";
+import { requestUrl, TFile, TFolder, type App, type DataWriteOptions } from "obsidian";
 import type { HttpClient } from "../core/http";
 import { PLUGIN_ID } from "../core/ignore";
+import type { FileDates } from "../core/protocol";
 import { emptyState, type FileStat, type StateStore, type SyncState, type VaultFs } from "../core/types";
 
 /**
@@ -28,7 +29,7 @@ export class ObsidianFs implements VaultFs {
   async list(): Promise<FileStat[]> {
     const out: FileStat[] = this.app.vault
       .getFiles()
-      .map((f) => ({ path: f.path, size: f.stat.size, mtime: f.stat.mtime }));
+      .map((f) => ({ path: f.path, size: f.stat.size, mtime: f.stat.mtime, ctime: f.stat.ctime }));
     if (this.syncConfigDir) await this.walk(this.cfg, out);
     return out;
   }
@@ -41,7 +42,7 @@ export class ObsidianFs implements VaultFs {
       // Skip our own folder early; it holds the token and state.
       if (f.startsWith(`${this.cfg}/plugins/${PLUGIN_ID}/`)) continue;
       const st = await adapter.stat(f);
-      if (st?.type === "file") out.push({ path: f, size: st.size, mtime: st.mtime });
+      if (st?.type === "file") out.push({ path: f, size: st.size, mtime: st.mtime, ctime: st.ctime });
     }
     for (const d of listing.folders) {
       if (d === `${this.cfg}/plugins/${PLUGIN_ID}`) continue;
@@ -71,25 +72,58 @@ export class ObsidianFs implements VaultFs {
     }
   }
 
-  async write(path: string, data: ArrayBuffer, expect: ArrayBuffer | null | "unchecked"): Promise<FileStat | null> {
+  async write(
+    path: string,
+    data: ArrayBuffer,
+    expect: ArrayBuffer | null | "unchecked",
+    dates: FileDates = {},
+  ): Promise<FileStat | null> {
     await this.ensureParent(path);
     const adapter = this.app.vault.adapter;
     const file = this.app.vault.getAbstractFileByPath(path);
     if (expect === null) {
       if (await adapter.exists(path)) return null;
-      if (this.inConfig(path)) await adapter.writeBinary(path, data);
-      else await this.app.vault.createBinary(path, data); // (throws if it exists)
-    } else if (!(await this.replace(path, file instanceof TFile ? file : null, data, expect))) {
+      const opts = options(dates);
+      await this.dated(path, data, dates, async () => {
+        if (this.inConfig(path)) await adapter.writeBinary(path, data, opts);
+        else await this.app.vault.createBinary(path, data, opts); // (throws if it exists)
+      });
+    } else if (!(await this.replace(path, file instanceof TFile ? file : null, data, expect, dates))) {
       return null;
     }
     const st = await adapter.stat(path);
     if (!st) throw new Error("it was written but can't be found");
-    return { path, size: st.size, mtime: st.mtime };
+    return { path, size: st.size, mtime: st.mtime, ctime: st.ctime };
+  }
+
+  /** Obsidian sets the dates after writing. If only that fails, the file is
+   *  there all the same. */
+  private async dated(path: string, data: ArrayBuffer, dates: FileDates, write: () => Promise<void>) {
+    try {
+      await write();
+    } catch (e) {
+      if (!dates.mtime && !dates.ctime) throw e;
+      const now = await this.app.vault.adapter.readBinary(path).catch(() => null);
+      if (!now || !equal(now, data)) throw e;
+    }
   }
 
   /** Overwrites a file if it still holds `expect`. */
-  private async replace(path: string, file: TFile | null, data: ArrayBuffer, expect: ArrayBuffer | "unchecked"): Promise<boolean> {
+  private async replace(
+    path: string,
+    file: TFile | null,
+    data: ArrayBuffer,
+    expect: ArrayBuffer | "unchecked",
+    dates: FileDates,
+  ): Promise<boolean> {
     const { vault } = this.app;
+    // Obsidian only sees that a file changed if its size or time did. With
+    // the time it had before, an open editor would go on showing the old
+    // text, and later save it.
+    const had = [file?.stat.mtime, (await vault.adapter.stat(path))?.mtime];
+    let mtime = dates.mtime;
+    while (mtime && had.some((t) => t !== undefined && Math.abs(t - (mtime as number)) < 1000)) mtime += 1000;
+    const opts = options({ ...dates, mtime });
     const before = expect === "unchecked" ? null : asText(expect);
     const after = asText(data);
     if (before !== null && after !== null) {
@@ -100,17 +134,19 @@ export class ObsidianFs implements VaultFs {
         same = noBom(now) === noBom(before);
         return same ? after : now;
       };
-      if (file) await vault.process(file, swap);
-      else await vault.adapter.process(path, swap);
+      await this.dated(path, data, dates, async () => {
+        if (file) await vault.process(file, swap, opts);
+        else await vault.adapter.process(path, swap, opts);
+      });
       return same;
     }
     if (expect !== "unchecked") {
-      const now = new Uint8Array(await this.read(path));
-      const want = new Uint8Array(expect);
-      if (now.length !== want.length || now.some((x, i) => x !== want[i])) return false;
+      if (!equal(await this.read(path), expect)) return false;
     }
-    if (file) await vault.modifyBinary(file, data);
-    else await vault.adapter.writeBinary(path, data);
+    await this.dated(path, data, dates, async () => {
+      if (file) await vault.modifyBinary(file, data, opts);
+      else await vault.adapter.writeBinary(path, data, opts);
+    });
     return true;
   }
 
@@ -141,8 +177,16 @@ export class ObsidianFs implements VaultFs {
       throw e;
     });
     if (!st || st.type !== "file") return null;
-    return { path, size: st.size, mtime: st.mtime };
+    return { path, size: st.size, mtime: st.mtime, ctime: st.ctime };
   }
+}
+
+/** (A new object each time: Obsidian adds to it.) */
+const options = (d: FileDates): DataWriteOptions => ({ ...(d.mtime ? { mtime: d.mtime } : {}), ...(d.ctime ? { ctime: d.ctime } : {}) });
+
+function equal(a: ArrayBuffer, b: ArrayBuffer): boolean {
+  const [x, y] = [new Uint8Array(a), new Uint8Array(b)];
+  return x.length === y.length && x.every((v, i) => v === y[i]);
 }
 
 /** The text in `data`, or null if it isn't text that survives being read and

@@ -1,0 +1,168 @@
+// When notes were created and changed: carried along for sorting, through the
+// real adapter on a real folder. Never a reason to lose or overwrite text.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { Server } from "./helpers";
+import { ObsDevice } from "./obsdev";
+
+let s: Server, mac: ObsDevice, phone: ObsDevice;
+beforeEach(async () => {
+  s = new Server();
+  await s.start();
+  mac = new ObsDevice("laptop", s);
+  phone = new ObsDevice("iPhone", s);
+});
+afterEach(() => {
+  s.stop();
+  for (const d of [mac, phone]) rmSync(d.a.root, { recursive: true, force: true });
+});
+const settle = async () => {
+  for (let i = 0; i < 3; i++) for (const d of [mac, phone]) await d.sync();
+};
+const T = Date.UTC(2015, 0, 2, 3, 4, 5);
+const setTime = (d: ObsDevice, p: string, ms: number) => utimesSync(join(d.a.root, p), ms / 1000, ms / 1000);
+const time = (d: ObsDevice, p: string) => Math.round(statSync(join(d.a.root, p)).mtimeMs);
+const stored = () => JSON.parse(readFileSync(join(s.dir, "data/state/dates.json"), "utf8"));
+
+it("a file keeps its date on the other device, also after edits and renames", async () => {
+  for (const [p, t] of [["a.md", "a\n"], ["F/pic.png", "\0pic"], [".obsidian/app.json", "{}\n"]]) {
+    mac.u.set(p, t);
+    setTime(mac, p, T);
+  }
+  await settle();
+  for (const p of ["a.md", "F/pic.png", ".obsidian/app.json"]) expect(time(phone, p)).toBe(T);
+  phone.u.set("a.md", "a\nmore\n");
+  setTime(phone, "a.md", T + 60_000);
+  await settle();
+  expect(mac.u.get("a.md")).toBe("a\nmore\n");
+  expect(time(mac, "a.md")).toBe(T + 60_000);
+  mac.u.mv("a.md", "b.md");
+  mac.engine.noteRename("a.md", "b.md");
+  await settle();
+  expect(time(phone, "b.md")).toBe(T + 60_000);
+  expect(stored()["b.md"].ctime).toBeLessThanOrEqual(T);
+  expect(stored()["a.md"]).toBeUndefined();
+});
+
+it("a new version never gets the very date the old one had, or Obsidian wouldn't see it", async () => {
+  mac.u.set("a.md", "one\n");
+  setTime(mac, "a.md", T);
+  await settle();
+  mac.u.set("a.md", "two\n"); // same size, and a tool put the date back
+  setTime(mac, "a.md", T);
+  mac.engine.noteRename("a.md", "a.md"); // (makes the engine read it again)
+  await settle();
+  expect(phone.u.get("a.md")).toBe("two\n");
+  expect(Math.abs(time(phone, "a.md") - T)).toBeGreaterThanOrEqual(1000);
+});
+
+it("a merged note is as new as the merge, and a date in the future is not believed", async () => {
+  mac.u.set("a.md", "1\n2\n3\n4\n5\n");
+  mac.u.set("b.md", "b\n");
+  setTime(mac, "a.md", T);
+  setTime(mac, "b.md", Date.now() + 1e10);
+  await settle();
+  expect(time(phone, "b.md")).toBeLessThanOrEqual(Date.now());
+  const before = Date.now();
+  mac.u.set("a.md", "1 mac\n2\n3\n4\n5\n");
+  phone.u.set("a.md", "1\n2\n3\n4\n5 phone\n");
+  await settle();
+  for (const d of [mac, phone]) expect(d.u.get("a.md")).toBe("1 mac\n2\n3\n4\n5 phone\n");
+  expect(stored()["a.md"].mtime).toBeGreaterThanOrEqual(before);
+  expect(stored()["a.md"].ctime).toBeLessThanOrEqual(T);
+});
+
+it("where dates can't be set, the content still arrives, without a complaint", async () => {
+  phone.a.hooks.datesFail = true;
+  mac.u.set("a.md", "one\n");
+  mac.u.set("p.png", "\0one");
+  setTime(mac, "a.md", T);
+  await mac.sync();
+  expect((await phone.sync()).problems).toEqual([]);
+  mac.u.set("a.md", "two!\n");
+  mac.u.set("p.png", "\0two!");
+  await mac.sync();
+  const r = await phone.sync();
+  expect(r.problems).toEqual([]);
+  expect(phone.u.get("a.md")).toBe("two!\n");
+  expect(phone.u.get("p.png")).toBe("\0two!");
+  expect((await phone.sync()).pushed).toEqual([]);
+});
+
+it("lost or damaged dates on the server stop nothing, and come back from a device", async () => {
+  mac.u.set("a.md", "a\n");
+  mac.u.set("b.md", "b\n");
+  setTime(mac, "a.md", T);
+  await settle();
+  const file = join(s.dir, "data/state/dates.json");
+  writeFileSync(file, "{ damaged");
+  mac.u.set("b.md", "b2\n");
+  await settle();
+  expect(phone.u.get("b.md")).toBe("b2\n");
+  expect(stored()["a.md"]).toBeUndefined();
+  // As after a restore from the mirror: the devices start over.
+  await mac.engine.resetState();
+  await mac.sync();
+  expect(stored()["a.md"].mtime).toBe(T);
+  const ipad = new ObsDevice("iPad", s);
+  await ipad.sync();
+  expect(time(ipad, "a.md")).toBe(T);
+  rmSync(ipad.a.root, { recursive: true });
+});
+
+it("a save by the editor just before a dated download is kept, with its own date", async () => {
+  mac.u.set("a.md", "1\n2\n3\n4\n5\n");
+  await settle();
+  mac.u.set("a.md", "1 mac\n2\n3\n4\n5\n");
+  setTime(mac, "a.md", T);
+  await mac.sync();
+  const before = Date.now() - 1000;
+  phone.a.hooks.beforeProcess = () => {
+    phone.a.hooks.beforeProcess = undefined;
+    phone.u.set("a.md", "1\n2\n3\n4\n5 typed\n");
+  };
+  await phone.sync();
+  expect(time(phone, "a.md")).toBeGreaterThan(before);
+  await settle();
+  for (const d of [mac, phone]) expect(d.u.get("a.md")).toBe("1 mac\n2\n3\n4\n5 typed\n");
+});
+
+it("import takes the dates of the files, or of a list made on the Mac", async () => {
+  const src = join(s.dir, "src");
+  mkdirSync(join(src, "d"), { recursive: true });
+  for (const p of ["n.md", "d/shot 1\u202fPM.png"]) {
+    writeFileSync(join(src, p), "x" + p);
+    utimesSync(join(src, p), T / 1000, T / 1000);
+  }
+  s.ctl("import", src);
+  await phone.sync();
+  expect(phone.u.ls()).toEqual(["d/shot 1 PM.png", "n.md"]);
+  for (const p of phone.u.ls()) expect(time(phone, p)).toBe(T);
+
+  const list = join(s.dir, "dates.tsv");
+  const C = Date.UTC(2010, 0, 1);
+  writeFileSync(list, `${C / 1000}\t${T / 1000 + 5}\t./n.md\n${C / 1000}\t${T / 1000}\t./d/shot 1\u202fPM.png\n`);
+  const two = new Server();
+  two.ctl("import", src, "--dates", list);
+  const d = JSON.parse(readFileSync(join(two.dir, "data/state/dates.json"), "utf8"));
+  expect(d["n.md"]).toMatchObject({ mtime: T + 5000, ctime: C });
+  expect(d["d/shot 1 PM.png"]).toMatchObject({ mtime: T, ctime: C });
+  // Exported again with the dates.
+  two.ctl("export", join(two.dir, "out"));
+  expect(Math.round(statSync(join(two.dir, "out/n.md")).mtimeMs)).toBe(T + 5000);
+  two.stop();
+  // A list that lacks a file is refused before anything is imported.
+  writeFileSync(list, `${C / 1000}\t${T / 1000}\t./n.md\n`);
+  const three = new Server();
+  expect(() => three.ctl("import", src, "--dates", list)).toThrow(/not in the list of dates/);
+  three.stop();
+});
+
+it.runIf(process.platform === "darwin")("the list made on the Mac is what import reads", () => {
+  mac.u.set("d/a b.md", "x");
+  setTime(mac, "d/a b.md", T);
+  const out = execFileSync(resolve(import.meta.dirname, "../../scripts/list-dates.sh"), [mac.a.root], { encoding: "utf8" });
+  expect(out).toBe(`${T / 1000}\t${T / 1000}\t./d/a b.md\n`);
+});

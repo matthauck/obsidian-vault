@@ -150,6 +150,7 @@ pub fn router(mut state: AppState, cfg: &ServerConfig) -> Router {
         .route("/lfs/{oid}", get(lfs))
         .route("/upload/{sha256}", put(upload))
         .route("/missing", post(missing))
+        .route("/dates", post(dates))
         .route("/push", post(push))
         .route("/push/{id}", get(push_result))
         .layer(DefaultBodyLimit::max(cfg.max_upload_bytes))
@@ -367,6 +368,18 @@ async fn missing(
     Json(MissingResponse {
         missing: st.vault.missing_uploads(&req.sha256),
     })
+}
+
+async fn dates(
+    State(st): State<AppState>,
+    Json(req): Json<DatesRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let v = st.vault.clone();
+    blocking(move || {
+        v.fill_dates(&req.files)?;
+        Ok(Json(serde_json::json!({})))
+    })
+    .await
 }
 
 async fn push(

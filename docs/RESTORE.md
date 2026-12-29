@@ -63,7 +63,9 @@ Then add the devices again. vaultd gives the
 restored repo a new server id, so devices see it and start over safely: identical files are kept
 as they are, and anything that differs is sent up and kept as a conflict (markers in a
 note, a copy beside any other file).
-Nothing is deleted from a device.
+Nothing is deleted from a device. The mirror doesn't have the dates of the
+files; the first device that connects gives them back, so start with the one
+that has been in use.
 
 If the mirror is gone too, restore the `vaultd` dataset from a ZFS snapshot,
 or import a device's vault folder with `vaultctl import` into an empty

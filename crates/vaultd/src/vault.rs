@@ -1,5 +1,6 @@
 //! The vault: everything vaultd does to the repo, independent of HTTP.
 
+use crate::dates::{self, Dates};
 use crate::git::{Author, DiffEntry, Entry, Git, MergeOutcome, Tree, MAIN_REF};
 use crate::store::{self, Layout, QuarantineRecord};
 use anyhow::{anyhow, Context, Result};
@@ -199,6 +200,7 @@ impl Vault {
                 .iter()
                 .filter_map(|(p, o)| o.as_deref().map(|o| (p.as_str(), o))),
         )?;
+        let dates = Dates::load(&self.layout);
         let mut changes = Vec::with_capacity(entries.len());
         for (path, oid) in entries {
             match oid {
@@ -207,11 +209,13 @@ impl Vault {
                     let size = sizes.next().unwrap_or(0);
                     let lfs = lfs_refs.remove(&path);
                     let size = lfs.as_ref().map(|l| l.size).unwrap_or(size);
+                    let dates = dates.get(&path, &blob);
                     changes.push(RemoteChange::Upsert {
                         path,
                         blob,
                         size,
                         lfs,
+                        dates,
                     });
                 }
             }
@@ -221,6 +225,12 @@ impl Vault {
             full: known_since.is_none(),
             changes,
         })
+    }
+
+    /// Dates a device knows for files the server listed without any.
+    pub fn fill_dates(&self, known: &[KnownDates]) -> Result<()> {
+        let _lock = self.lock()?;
+        dates::fill(&self.layout, &self.tree()?, known)
     }
 
     /// The LFS object behind a blob, if the path is LFS-tracked.
@@ -677,6 +687,8 @@ impl Vault {
                 },
             )?;
         }
+        // Before the new head is there for others to ask about.
+        dates::record(&self.layout, &before, &work.tree, req, &resp.results);
         if let Some(h) = &new_head {
             self.git.update_ref(MAIN_REF, h, head.as_deref())?;
         }
@@ -1094,6 +1106,7 @@ impl Vault {
             .ok_or_else(|| anyhow!("unknown revision {rev}"))?;
         let mut tree = self.git.ls_tree(Some(&commit))?;
         tree.retain(|p, _| !paths::is_server_managed(p));
+        let dates = Dates::load(&self.layout);
         for (path, e) in &tree {
             let out = dest.join(path);
             std::fs::create_dir_all(out.parent().unwrap())?;
@@ -1105,6 +1118,14 @@ impl Vault {
                     std::fs::copy(obj, &out)?;
                 }
                 None => std::fs::write(&out, self.git.cat_blob(&e.oid)?)?,
+            }
+            if let Some(ms) = dates.get(path, &e.oid).mtime {
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64);
+                // (Not every disk can; the content is what counts.)
+                let _ = std::fs::File::options()
+                    .write(true)
+                    .open(&out)
+                    .and_then(|f| f.set_modified(at));
             }
         }
         Ok(tree.len())

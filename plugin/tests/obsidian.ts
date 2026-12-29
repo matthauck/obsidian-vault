@@ -18,7 +18,7 @@ export const normalizePath = (o: string) => {
 export const requestUrl = async () => { throw new Error("n/a"); };
 
 export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
-  type E = { type: "file" | "folder"; real: string; size: number; mtime: number };
+  type E = { type: "file" | "folder"; real: string; size: number; mtime: number; ctime: number };
   const hidden = (p: string) => p.split("/").some((x) => x.startsWith("."));
   const index = () => {
     const m = new Map<string, E>();
@@ -26,7 +26,7 @@ export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
       for (const n of fs.readdirSync(P.join(root, d))) {
         const real = d ? d + "/" + n : n;
         const st = fs.statSync(P.join(root, real));
-        m.set(normalizePath(real), { type: st.isDirectory() ? "folder" : "file", real, size: st.size, mtime: Math.round(st.mtimeMs) });
+        m.set(normalizePath(real), { type: st.isDirectory() ? "folder" : "file", real, size: st.size, mtime: Math.round(st.mtimeMs), ctime: Math.round(st.birthtimeMs) });
         if (st.isDirectory()) walk(real);
       }
     };
@@ -42,12 +42,19 @@ export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
     return P.join(root, p);
   };
   const ab = (d: Buffer) => d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength) as ArrayBuffer;
-  const hooks: { afterWrite?: (p: string) => void; beforeProcess?: (p: string) => void } = {};
+  const hooks: { afterWrite?: (p: string) => void; beforeProcess?: (p: string) => void; datesFail?: boolean } = {};
   const trash = (p: string) => { fs.mkdirSync(P.join(root, ".trash"), { recursive: true }); let n = 0, t; do { t = P.join(root, ".trash", (n++ ? n + " " : "") + P.basename(p)); } while (fs.existsSync(t)); fs.renameSync(full(p), t); };
+  // Obsidian's applyWriteOptions. (It sets the creation date with a native
+  // module; here an earlier modification date takes it along, as on a Mac.)
+  type Opts = { mtime?: number; ctime?: number };
+  const times = (p: string, o?: Opts) => {
+    if (hooks.datesFail && (o?.mtime || o?.ctime)) throw new Error("can't set the dates");
+    for (const t of [o?.ctime, o?.mtime]) if (t) fs.utimesSync(full(p), t / 1000, t / 1000);
+  };
   const adapter = {
     exists: async (p: string) => fs.existsSync(full(p)),
     stat: async (p: string) => {
-      try { const s = fs.statSync(full(p)); return { type: s.isDirectory() ? "folder" : "file", size: s.size, mtime: Math.round(s.mtimeMs), ctime: 0 }; }
+      try { const s = fs.statSync(full(p)); return { type: s.isDirectory() ? "folder" : "file", size: s.size, mtime: Math.round(s.mtimeMs), ctime: Math.round(s.birthtimeMs) }; }
       catch (e: any) { if (e.code === "ENOENT") return null; throw e; }
     },
     list: async (p: string) => {
@@ -56,13 +63,13 @@ export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
       return r;
     },
     readBinary: async (p: string) => ab(fs.readFileSync(full(p))),
-    writeBinary: async (p: string, d: ArrayBuffer) => { fs.writeFileSync(full(p), Buffer.from(d)); hooks.afterWrite?.(p); },
+    writeBinary: async (p: string, d: ArrayBuffer, o?: Opts) => { fs.writeFileSync(full(p), Buffer.from(d)); times(p, o); hooks.afterWrite?.(p); },
     mkdir: async (p: string) => { fs.mkdirSync(full(p), { recursive: true }); },
     // One step in Obsidian's file queue: no other write can get in between.
-    process: async (p: string, fn: (s: string) => string) => {
+    process: async (p: string, fn: (s: string) => string, o?: Opts) => {
       hooks.beforeProcess?.(p);
       const now = fs.readFileSync(full(p), "utf8"), next = fn(now);
-      if (next !== now) { fs.writeFileSync(full(p), next); hooks.afterWrite?.(p); }
+      if (next !== now) { fs.writeFileSync(full(p), next); times(p, o); hooks.afterWrite?.(p); }
       return next;
     },
     trashLocal: async (p: string) => { trash(p); },
@@ -71,13 +78,13 @@ export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
   };
   const vault = {
     configDir: ".obsidian", adapter,
-    getFiles: () => [...index()].filter(([p, e]) => e.type === "file" && !hidden(p)).map(([p, e]) => Object.assign(new TFile(), { path: p, stat: { size: e.size, mtime: e.mtime, ctime: 0 } })),
-    getAbstractFileByPath: (p: string) => { const e = index().get(p); return e && !hidden(p) ? Object.assign(e.type === "file" ? new TFile() : new TFolder(), { path: p }) : null; },
+    getFiles: () => [...index()].filter(([p, e]) => e.type === "file" && !hidden(p)).map(([p, e]) => Object.assign(new TFile(), { path: p, stat: { size: e.size, mtime: e.mtime, ctime: e.ctime } })),
+    getAbstractFileByPath: (p: string) => { const e = index().get(p); return e && !hidden(p) ? Object.assign(e.type === "file" ? new TFile() : new TFolder(), { path: p, stat: { size: e.size, mtime: e.mtime, ctime: e.ctime } }) : null; },
     readBinary: (f: TFile) => adapter.readBinary(f.path),
-    modifyBinary: (f: TFile, d: ArrayBuffer) => adapter.writeBinary(f.path, d),
-    createBinary: async (p: string, d: ArrayBuffer) => { p = normalizePath(p); if (await adapter.exists(p)) throw new Error("File already exists."); await adapter.writeBinary(p, d); },
+    modifyBinary: (f: TFile, d: ArrayBuffer, o?: Opts) => adapter.writeBinary(f.path, d, o),
+    createBinary: async (p: string, d: ArrayBuffer, o?: Opts) => { p = normalizePath(p); if (await adapter.exists(p)) throw new Error("File already exists."); await adapter.writeBinary(p, d, o); },
     createFolder: async (p: string) => { if (await adapter.exists(p)) throw new Error("Folder already exists."); await adapter.mkdir(p); },
-    process: (f: TFile, fn: (s: string) => string) => adapter.process(f.path, fn),
+    process: (f: TFile, fn: (s: string) => string, o?: Opts) => adapter.process(f.path, fn, o),
     trash: async (f: TFile) => trash(f.path),
   };
   // What a user does, by raw path:

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use vaultd::store::{self, MirrorState, Registry};
 use vaultd::Vault;
 use vaultd_core::paths;
-use vaultd_core::protocol::{PushChange, PushRequest, Status, PROTOCOL_VERSION};
+use vaultd_core::protocol::{FileDates, PushChange, PushRequest, Status, PROTOCOL_VERSION};
 
 #[derive(Parser)]
 #[command(version, about = "Admin CLI for vaultd")]
@@ -42,6 +42,11 @@ enum Cmd {
         /// then replaces the server's, also where a device wrote a newer one.
         #[arg(long)]
         overwrite: bool,
+        /// A list of the notes' dates made on the Mac by
+        /// scripts/list-dates.sh. Copying to another machine loses the dates
+        /// files were created; this keeps them.
+        #[arg(long)]
+        dates: Option<PathBuf>,
     },
     /// Compare a folder with the server's files (after an import or a first
     /// sync). Exits non-zero on any difference.
@@ -118,13 +123,15 @@ fn main() -> Result<()> {
             plugin_settings,
             skip_symlinks,
             overwrite,
+            dates,
         } => {
             let vault = Vault::open(&cli.data)?;
             if !overwrite && vault.tree()?.keys().any(|p| !paths::is_server_managed(p)) {
                 bail!("the server already has notes, maybe newer than this folder; pass --overwrite to replace them with the folder's versions");
             }
             let files = vault_files(&folder, plugin_settings, skip_symlinks)?;
-            import(&vault, &folder, &device, files)?
+            let dates = dates.map(|p| read_dates(&p)).transpose()?;
+            import(&vault, &folder, &device, files, dates)?
         }
         Cmd::Verify {
             folder,
@@ -280,12 +287,61 @@ fn skip(rel: &str, plugin_settings: bool) -> bool {
         || rel.starts_with(".obsidian/plugins/vaultsync/")
 }
 
+fn file_dates(path: &Path) -> Result<FileDates> {
+    let m = std::fs::metadata(path)?;
+    let ms = |t: std::io::Result<std::time::SystemTime>| {
+        let since = t.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(since.as_millis() as i64)
+    };
+    let mtime = ms(m.modified());
+    // A copy is created later than the original was last changed.
+    let ctime = ms(m.created()).into_iter().chain(mtime).min();
+    Ok(FileDates { mtime, ctime })
+}
+
+/// Reads what scripts/list-dates.sh wrote: `created TAB changed TAB ./path`,
+/// in seconds.
+fn read_dates(list: &Path) -> Result<BTreeMap<String, FileDates>> {
+    let text =
+        std::fs::read_to_string(list).with_context(|| format!("reading {}", list.display()))?;
+    let mut out = BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let mut parts = line.splitn(3, '\t');
+        let mut time = || parts.next()?.parse::<i64>().ok()?.checked_mul(1000);
+        let (ctime, mtime) = (time(), time());
+        let (Some(ctime), Some(mtime), Some(path)) = (ctime, mtime, parts.next()) else {
+            bail!("{}, line {}: not a list of dates", list.display(), i + 1);
+        };
+        out.insert(
+            paths::canonical(path.strip_prefix("./").unwrap_or(path)),
+            FileDates {
+                mtime: Some(mtime),
+                ctime: Some(ctime),
+            },
+        );
+    }
+    Ok(out)
+}
+
 fn import(
     vault: &Vault,
     folder: &Path,
     device: &str,
     files: BTreeMap<String, PathBuf>,
+    dates: Option<BTreeMap<String, FileDates>>,
 ) -> Result<()> {
+    if let Some(d) = &dates {
+        let without: Vec<_> = files.keys().filter(|p| !d.contains_key(*p)).collect();
+        if !without.is_empty() {
+            for p in without.iter().take(10) {
+                println!("not in the list of dates: {p}");
+            }
+            bail!(
+                "{} files are not in the list of dates; make it anew from the same folder",
+                without.len()
+            );
+        }
+    }
     let tree = vault.tree()?;
     let mut changes = Vec::new();
     for (rel, path) in &files {
@@ -297,6 +353,10 @@ fn import(
             prev: vec![],
             sha256,
             size,
+            dates: match dates.as_ref().and_then(|d| d.get(rel)) {
+                Some(d) => *d,
+                None => file_dates(path)?,
+            },
         });
     }
     let req = PushRequest {

@@ -1,12 +1,14 @@
 // Interfaces the sync engine needs from its surroundings. The Obsidian
 // plugin implements them with the vault API; tests implement them in memory.
 
-import type { ChangesResponse, Hello, LfsRef, PushChange, PushRequest, PushResponse } from "./protocol";
+import type { ChangesResponse, FileDates, Hello, KnownDates, LfsRef, PushChange, PushRequest, PushResponse } from "./protocol";
 
 export interface FileStat {
   path: string;
   size: number;
   mtime: number;
+  /** When it was created, if the disk knows. */
+  ctime?: number;
 }
 
 /** The vault's files, by `/`-separated path relative to the vault root. */
@@ -20,9 +22,10 @@ export interface VaultFs {
    * If something else is there (the user just saved), nothing is written and
    * the result is null. This has to be one step for text files, or a save
    * between a check and the write would be lost. "unchecked" is for big
-   * files the caller has checked by size and time.
+   * files the caller has checked by size and time. `dates` are set on the
+   * file where possible; where not, that is no error.
    */
-  write(path: string, data: ArrayBuffer, expect: ArrayBuffer | null | "unchecked"): Promise<FileStat | null>;
+  write(path: string, data: ArrayBuffer, expect: ArrayBuffer | null | "unchecked", dates?: FileDates): Promise<FileStat | null>;
   /** Removes a file (the plugin moves it to the vault's .trash). */
   remove(path: string): Promise<void>;
   stat(path: string): Promise<FileStat | null>;
@@ -39,6 +42,8 @@ export interface Transport {
   push(req: PushRequest): Promise<PushResponse>;
   /** What an earlier push did; null if the server never applied it. */
   pushResult(id: string): Promise<PushResponse | null>;
+  /** Dates of files the server listed without any. */
+  fillDates(files: KnownDates[]): Promise<void>;
 }
 
 /** What the device knows about one file. */
@@ -63,7 +68,7 @@ export interface FileRecord {
 }
 
 /** What the server has at a path; `blob` null: nothing. */
-export interface RemoteFile {
+export interface RemoteFile extends FileDates {
   blob: string | null;
   size?: number;
   lfs?: LfsRef;

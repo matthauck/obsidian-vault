@@ -4,11 +4,9 @@ The order follows the plan: server first, then a test vault on the Mac,
 then a test vault on the iPhone, and only then the real vault. Nothing here
 touches the iCloud vault until step 9, and even then its files stay.
 
-**File dates don't come along.** Sync carries names and contents, not dates:
-in the new vaults every note is created and modified on the day it first
-synced there. Sorting by date, and Dataview's `file.ctime` and `file.mtime`,
-start over. The backup of step 5 keeps the old dates. If you depend on them,
-write them into the notes' properties first.
+**File dates come along** (from version 0.1.4 on), so sorting by modified or
+created time keeps working. Copying to the NAS loses the dates files were
+created, so step 5 writes them into a list that the import reads.
 
 ## 1. The image and the plugin release
 
@@ -117,18 +115,22 @@ so check first.
    ```
    (`ditto` also keeps the dates the notes were created; `rsync` doesn't.)
    If `COPIED` or `SAME` is missing, stop: the backup is not complete.
-4. Pack it, and keep both untouched until long after the migration:
+4. List when each note was created and changed:
    ```bash
-   tar -C "$B" -czf "$B.tar.gz" Notes && tar -tzf "$B.tar.gz" | wc -l
+   scripts/list-dates.sh "$B/Notes" > "$B/dates.tsv" && wc -l "$B/dates.tsv"
+   ```
+5. Pack it, and keep both untouched until long after the migration:
+   ```bash
+   tar -C "$B" -czf "$B.tar.gz" Notes dates.tsv && tar -tzf "$B.tar.gz" | wc -l
    ```
    Put the tarball on a second disk as well.
 
 ## 6. Test on the Mac
 
-1. Import a copy of the backup into the test instance. Copy `$B/Notes` to
-   the NAS (`/srv/vaultd/import/Notes`), then:
+1. Import a copy of the backup into the test instance. Copy `$B/Notes` and
+   `$B/dates.tsv` to the NAS (into `/srv/vaultd/import/`), then:
    ```bash
-   docker exec vaultd-test vaultctl import /import/Notes --device import
+   docker exec vaultd-test vaultctl import /import/Notes --dates /import/dates.tsv
    docker exec vaultd-test vaultctl verify /import/Notes
    ```
    `import` must end without an error, and lists anything it can't store.
@@ -155,8 +157,11 @@ so check first.
 5. Compare with the backup (settings-folder files differ by design, so
    only notes and attachments are compared). It must end with `SAME`:
    ```bash
-   scripts/check-copy.sh --notes "$B/Notes" ~/Notes-test
+   scripts/check-copy.sh --notes --dates "$B/Notes" ~/Notes-test
    ```
+   `--dates` also compares when the notes were changed. (Run it before
+   editing anything in the new vault.) On the iPhone, sort the file list by
+   modified time, then by created time, and see that the order is right.
    Your other plugins have to be turned on by hand on each device; which
    ones are on is not synced. Their settings aren't either, unless you turn
    on "Sync other plugins' settings". To carry them over, copy each

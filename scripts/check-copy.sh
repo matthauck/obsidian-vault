@@ -5,6 +5,7 @@
 #   scripts/check-copy.sh <original> <copy>            everything
 #   scripts/check-copy.sh --notes <original> <copy>    notes and attachments
 #                         only: no hidden files or folders (settings, .trash)
+#   --dates               also compares when files were last changed
 #
 # Names count as equal when Obsidian shows them the same: accents stored in
 # another form, and the narrow space macOS puts in screenshot names.
@@ -15,8 +16,12 @@ exec perl - "$@" <<'PERL'
 use strict; use warnings;
 use Digest::SHA; use Encode qw(decode); use File::Find; use Unicode::Normalize qw(NFC);
 binmode STDOUT, ':utf8';
-my $notes = @ARGV && $ARGV[0] eq '--notes' ? shift @ARGV : 0;
-die "usage: check-copy.sh [--notes] <original> <copy>\n" unless @ARGV == 2;
+my ($notes, $dates) = (0, 0);
+while (@ARGV && $ARGV[0] =~ /^--/) {
+    my $o = shift @ARGV;
+    if ($o eq '--notes') { $notes = 1 } elsif ($o eq '--dates') { $dates = 1 } else { @ARGV = (); }
+}
+die "usage: check-copy.sh [--notes] [--dates] <original> <copy>\n" unless @ARGV == 2;
 my $bad = 0;
 sub bad { print "$_[0]\n"; $bad++ }
 
@@ -58,6 +63,7 @@ for my $p (sort keys %$from) {
     my ($a, $b) = (sha($from->{$p}), sha($to->{$p}));
     if (!defined $a || !defined $b) { bad("UNREADABLE $p") }
     elsif ($a ne $b) { bad("DIFFERENT $p") }
+    elsif ($dates && abs((stat $from->{$p})[9] - (stat $to->{$p})[9]) > 2) { bad("OTHER DATE $p") }
 }
 exists $from->{$_} or bad("EXTRA $_") for sort keys %$to;
 my $n = keys %$from;

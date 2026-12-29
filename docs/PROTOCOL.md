@@ -20,6 +20,7 @@ token>`. Types are in `crates/vaultd-core/src/protocol.rs` (Rust) and
 | `PUT /upload/<sha256>` | Upload a file body; rejected unless it hashes to the name |
 | `POST /push` | Apply a list of upserts, deletes and renames, each with its base |
 | `GET /push/<id>` | What the device's last push did, if its response got lost; 404 if it was never applied |
+| `POST /dates` | Dates of files the server listed without any; what it knows already stays |
 | `GET /healthz` | No auth; `ok` |
 
 ## One sync
@@ -128,6 +129,22 @@ out and reported on the device; everything else still syncs.
 
 The plugin also refuses a full listing that would remove more than 20 local
 files, and never overwrites a file that changed since the scan.
+
+## File dates
+
+Changes in a push and in `/changes` can carry `mtime` and `ctime`: when the
+file was last changed and when it was created (ms since 1970). The device
+sets them on what it downloads. They are only for show, such as sorting:
+
+- No version of a file is ever chosen by its date, a different date alone is
+  not a change, and a date that can't be read, stored or set stops nothing.
+- The server keeps them in `state/dates.json`, not in git, so the mirror
+  doesn't have them. After a full listing a device sends the dates the
+  server lacks, which brings them back after a restore from the mirror.
+- A merged note is as new as the merge. The oldest creation date known for a
+  file stays. Dates in the future become the present.
+- Obsidian only notices that a file changed if its size or time did. So when
+  a new version has the time of the one it replaces, it gets a second more.
 
 ## Names
 

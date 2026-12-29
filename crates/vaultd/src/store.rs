@@ -66,6 +66,9 @@ impl Layout {
             .join("receipts")
             .join(format!("{}.json", file_key(name)))
     }
+    pub fn dates(&self) -> PathBuf {
+        self.root.join("state").join("dates.json")
+    }
     pub fn mirror_state(&self) -> PathBuf {
         self.root.join("state").join("mirror.json")
     }

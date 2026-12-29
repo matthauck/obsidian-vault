@@ -42,6 +42,30 @@ pub struct LfsRef {
     pub size: u64,
 }
 
+/// When a file was last changed and created (ms since 1970), as far as known.
+/// Only for show: no version of a file is ever chosen by its date.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDates {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime: Option<i64>,
+}
+
+/// `POST /api/v1/dates`: dates of files the server listed without any.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatesRequest {
+    pub files: Vec<KnownDates>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnownDates {
+    pub path: String,
+    pub blob: String,
+    #[serde(flatten)]
+    pub dates: FileDates,
+}
+
 /// One entry of `GET /api/v1/changes`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -54,6 +78,8 @@ pub enum RemoteChange {
         size: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lfs: Option<LfsRef>,
+        #[serde(flatten)]
+        dates: FileDates,
     },
     Delete {
         path: String,
@@ -93,6 +119,8 @@ pub enum PushChange {
         prev: Vec<String>,
         sha256: String,
         size: u64,
+        #[serde(flatten)]
+        dates: FileDates,
     },
     Delete {
         path: String,
@@ -108,6 +136,8 @@ pub enum PushChange {
         prev: Vec<String>,
         sha256: String,
         size: u64,
+        #[serde(flatten)]
+        dates: FileDates,
     },
 }
 

@@ -23,8 +23,21 @@ export interface LfsRef {
   size: number;
 }
 
+/** When a file was last changed and created (ms since 1970), as far as known.
+ *  Only for show: no version of a file is ever chosen by its date. */
+export interface FileDates {
+  mtime?: number;
+  ctime?: number;
+}
+
+/** Body of `POST /dates` is `{ files: KnownDates[] }`. */
+export interface KnownDates extends FileDates {
+  path: string;
+  blob: string;
+}
+
 export type RemoteChange =
-  | { op: "upsert"; path: string; blob: string; size: number; lfs?: LfsRef }
+  | ({ op: "upsert"; path: string; blob: string; size: number; lfs?: LfsRef } & FileDates)
   | { op: "delete"; path: string };
 
 export interface ChangesResponse {
@@ -37,9 +50,9 @@ export interface ChangesResponse {
  *  downloaded only a moment ago. The server works out which of them the text
  *  was made from. */
 export type PushChange =
-  | { op: "upsert"; path: string; base: string | null; prev?: string[]; sha256: string; size: number }
+  | ({ op: "upsert"; path: string; base: string | null; prev?: string[]; sha256: string; size: number } & FileDates)
   | { op: "delete"; path: string; base: string }
-  | { op: "rename"; from: string; path: string; base: string; prev?: string[]; sha256: string; size: number };
+  | ({ op: "rename"; from: string; path: string; base: string; prev?: string[]; sha256: string; size: number } & FileDates);
 
 export interface PushRequest {
   protocol: number;

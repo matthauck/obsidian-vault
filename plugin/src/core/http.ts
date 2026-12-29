@@ -2,7 +2,7 @@
 // Obsidian's requestUrl (no CORS, but base64 on mobile) for JSON and fetch
 // (streams, needs CORS and HTTPS) for file bodies, and tests can use fetch.
 
-import type { ChangesResponse, ErrorBody, Hello, PushRequest, PushResponse } from "./protocol";
+import type { ChangesResponse, ErrorBody, Hello, KnownDates, PushRequest, PushResponse } from "./protocol";
 import type { Transport } from "./types";
 
 export interface HttpRequest {
@@ -164,6 +164,10 @@ export class HttpTransport implements Transport {
 
   push(req: PushRequest): Promise<PushResponse> {
     return this.postJson("/push", req, PUSH_MS);
+  }
+
+  async fillDates(files: KnownDates[]): Promise<void> {
+    await this.postJson("/dates", { files });
   }
 
   async pushResult(id: string): Promise<PushResponse | null> {

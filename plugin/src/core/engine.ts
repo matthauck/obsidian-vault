@@ -17,7 +17,7 @@
 import { gitBlobSha1, sha256Hex } from "./hash";
 import { canonical, invalidPath } from "./ignore";
 import { OfflineError, ServerError } from "./http";
-import { PROTOCOL_VERSION, type PushChange, type PushResponse } from "./protocol";
+import { PROTOCOL_VERSION, type ChangesResponse, type FileDates, type KnownDates, type PushChange, type PushResponse } from "./protocol";
 import { emptyState, type FileRecord, type RemoteFile, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
 
 export { OfflineError, ServerError };
@@ -62,6 +62,7 @@ export interface SyncReport {
 interface Local {
   size: number;
   mtime: number;
+  ctime?: number;
   sha256: string;
 }
 
@@ -297,7 +298,7 @@ export class SyncEngine {
           delete rec.prevAt;
         }
       }
-      scan.set(path, { size: f.size, mtime: f.mtime, sha256: sha });
+      scan.set(path, { size: f.size, mtime: f.mtime, ctime: f.ctime, sha256: sha });
     }
     return scan;
   }
@@ -348,7 +349,7 @@ export class SyncEngine {
     const news: Record<string, RemoteFile> = {};
     for (const ch of resp.changes) {
       if (this.opts.isIgnored(ch.path)) continue;
-      news[ch.path] = ch.op === "delete" ? { blob: null } : { blob: ch.blob, size: ch.size, lfs: ch.lfs };
+      news[ch.path] = ch.op === "delete" ? { blob: null } : { blob: ch.blob, size: ch.size, lfs: ch.lfs, mtime: ch.mtime, ctime: ch.ctime };
     }
     if (resp.full) {
       const gone = Object.keys(st.files).filter((p) => !news[p] && !this.opts.isIgnored(p));
@@ -384,6 +385,26 @@ export class SyncEngine {
       }
     }
     if (applied) await this.store.save(st);
+    if (resp.full) await this.fillDates(st, scan, resp, report);
+  }
+
+  /** After a full listing, tells the server the dates it doesn't know (it
+   *  was rebuilt from the mirror, say). Never worth failing a sync for. */
+  private async fillDates(st: SyncState, scan: Scan, resp: ChangesResponse, report: SyncReport) {
+    const files: KnownDates[] = [];
+    for (const ch of resp.changes) {
+      if (ch.op === "delete" || ch.mtime !== undefined) continue;
+      const loc = scan.get(ch.path);
+      const rec = st.files[ch.path];
+      if (report.downloaded.includes(ch.path)) continue; // its date here is that of the download
+      if (loc && rec?.blob === ch.blob && rec.sha256 === loc.sha256) files.push({ path: ch.path, blob: ch.blob, ...datesOf(loc) });
+    }
+    if (!files.length) return;
+    try {
+      await this.t.fillDates(files);
+    } catch (e) {
+      this.log(`the server didn't take the file dates: ${message(e)}`);
+    }
   }
 
   /** Brings one file to what the server has. False if that has to wait. */
@@ -506,7 +527,7 @@ export class SyncEngine {
     }
     this.goOn();
     this.opts.onLocalWrite?.(disk);
-    const stat = await this.fs.write(disk, data, expect);
+    const stat = await this.fs.write(disk, data, expect, { mtime: want.mtime, ctime: want.ctime });
     if (!stat) return false;
     const sha256 = await sha256Hex(data);
     // The stat may already be that of a save by the user right after our
@@ -520,7 +541,7 @@ export class SyncEngine {
       st.files[path].prev = [...(again ? (old.prev ?? []) : []), old.blob].slice(-MAX_PREV);
       st.files[path].prevAt = Date.now();
     }
-    scan.set(path, { size: stat.size, mtime: stat.mtime, sha256 });
+    scan.set(path, { size: stat.size, mtime: stat.mtime, ctime: stat.ctime, sha256 });
     this.hashCache.delete(path);
     return true;
   }
@@ -548,7 +569,7 @@ export class SyncEngine {
 
     const rename = (from: string, to: string) => {
       const loc = scan.get(to) as Local;
-      changes.push({ op: "rename", from, path: to, base: st.files[from].blob, prev: st.files[from].prev, sha256: loc.sha256, size: loc.size });
+      changes.push({ op: "rename", from, path: to, base: st.files[from].blob, prev: st.files[from].prev, sha256: loc.sha256, size: loc.size, ...datesOf(loc) });
       missing.delete(from);
       untracked.delete(to);
     };
@@ -577,12 +598,12 @@ export class SyncEngine {
     for (const [path, loc] of scan) {
       const rec = st.files[path];
       if (rec && rec.sha256 !== loc.sha256) {
-        changes.push({ op: "upsert", path, base: rec.blob, prev: rec.prev, sha256: loc.sha256, size: loc.size });
+        changes.push({ op: "upsert", path, base: rec.blob, prev: rec.prev, sha256: loc.sha256, size: loc.size, ...datesOf(loc) });
       }
     }
     for (const path of untracked) {
       const loc = scan.get(path) as Local;
-      changes.push({ op: "upsert", path, base: null, sha256: loc.sha256, size: loc.size });
+      changes.push({ op: "upsert", path, base: null, sha256: loc.sha256, size: loc.size, ...datesOf(loc) });
     }
     const twins = new Set([...scan.keys()].map(fold));
     for (const path of missing) {
@@ -716,6 +737,12 @@ const IN_THE_WAY = "something else with this name is on this device, maybe an em
 function stopsSync(e: unknown): boolean {
   return e instanceof OfflineError || e instanceof StoppedError || (e instanceof ServerError && [401, 403, 423].includes(e.status));
 }
+
+/** In whole milliseconds, which is all the protocol takes. */
+const datesOf = (loc: Local): FileDates => ({
+  mtime: loc.mtime > 0 ? Math.round(loc.mtime) : undefined,
+  ctime: loc.ctime && loc.ctime > 0 ? Math.round(loc.ctime) : undefined,
+});
 
 const message = (e: unknown) => (e as Error)?.message ?? String(e);
 

@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { SyncEngine, type EngineOptions } from "../src/core/engine";
 import { fetchClient, HttpTransport, OfflineError } from "../src/core/http";
+import type { KnownDates } from "../src/core/protocol";
 import type { PushRequest } from "../src/core/protocol";
 import { makeIgnore } from "../src/core/ignore";
 import { emptyState, type FileStat, type StateStore, type SyncState, type Transport, type VaultFs } from "../src/core/types";
@@ -199,6 +200,7 @@ export class FlakyTransport implements Transport {
   upload = (s: string, d: ArrayBuffer) => this.run("upload", () => this.inner.upload(s, d));
   push = (r: PushRequest) => this.run("push", () => this.inner.push(r));
   pushResult = (id: string) => this.run("pushResult", () => this.inner.pushResult(id));
+  fillDates = (files: KnownDates[]) => this.run("fillDates", () => this.inner.fillDates(files));
 }
 
 /** From now on, nothing the engine does has any effect, as when the app is
