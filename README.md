@@ -16,9 +16,11 @@ change kept in git.
 
 The design and the reasons for it are in the "Obsidian vault sync and
 versioning plan" doc. How syncing, conflicts and the safety guards work is
-in [docs/PROTOCOL.md](docs/PROTOCOL.md). Setup is in
-[docs/INSTALL.md](docs/INSTALL.md), restores in
-[docs/RESTORE.md](docs/RESTORE.md).
+in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+- [Install](docs/INSTALL.md): the server, the plugin and an empty vault
+- [Migrate](docs/MIGRATE.md): bring in an existing vault from iCloud
+- [Restore](docs/RESTORE.md): get an old version, or everything, back
 
 ## Layout
 
@@ -54,3 +56,15 @@ cargo run -p vaultd -- --data /tmp/vd --listen 127.0.0.1:8384
 ```
 
 Needs git and git-lfs on the machine running vaultd (the image has both).
+
+## Release
+
+Pushing to `main` releases what changed, once the tests pass:
+
+- **Plugin:** a GitHub release with `main.js` and `manifest.json`, which BRAT
+  offers as an update. The patch version is bumped in a commit to `main`, so
+  pull before your next change. For a bigger step, set the version in
+  `manifest.json` yourself (e.g. `0.2.0`).
+- **Server:** `ghcr.io/matthauck/obsidian-sync:latest` (amd64), only if the
+  push touches the server. If that build fails and the fix doesn't touch the
+  server, start "Build and publish image" by hand, or the image stays old.

@@ -1,5 +1,5 @@
-# vaultd on the NAS. Put it behind HTTPS (see docs/INSTALL.md) and keep the
-# port on your LAN/VPN only.
+# vaultd, to run behind your reverse proxy (see docs/INSTALL.md). Only the
+# proxy should reach the port: it is plain HTTP.
 services:
   vaultd:
     image: ghcr.io/matthauck/obsidian-sync:latest
