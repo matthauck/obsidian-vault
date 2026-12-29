@@ -597,4 +597,19 @@ mod walk_tests {
         std::fs::write(d.path().join("A\u{a0}b.md"), "y").unwrap();
         assert!(vault_files(d.path(), false, true).is_err());
     }
+
+    #[test]
+    fn a_list_of_dates_is_read_whole_or_not_at_all() {
+        let d = tempfile::tempdir().unwrap();
+        let list = d.path().join("dates.tsv");
+        std::fs::write(&list, "10\t20\t./a\tb.md\n0\t30\t./shot 1\u{202f}PM.png\n").unwrap();
+        let dates = read_dates(&list).unwrap();
+        assert_eq!(dates["a\tb.md"].ctime, Some(10_000));
+        assert_eq!(dates["a\tb.md"].mtime, Some(20_000));
+        assert_eq!(dates["shot 1 PM.png"].mtime, Some(30_000));
+        for bad in ["10\t20\n", "x\t20\ta.md\n", "10\t20\ta.md\nb.md\n"] {
+            std::fs::write(&list, bad).unwrap();
+            assert!(read_dates(&list).is_err(), "{bad:?}");
+        }
+    }
 }
