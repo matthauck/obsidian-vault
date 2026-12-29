@@ -34,7 +34,11 @@ export class SettingsTab extends PluginSettingTab {
     containerEl.empty();
 
     const status = new Setting(containerEl).setName("Status");
-    void this.plugin.describe().then((d) => status.setDesc(d));
+    // The braces matter: a Setting has a then() method, so a promise that is
+    // given one waits for it, gets it back, waits again, and hangs Obsidian.
+    void this.plugin.describe().then((d) => {
+      status.setDesc(d);
+    });
 
     new Setting(containerEl)
       .setName("Server URL")
