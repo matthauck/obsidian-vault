@@ -14,9 +14,8 @@ change kept in git.
 - **vaultctl** (CLI beside vaultd) adds devices, shows status, reviews
   quarantined pushes, imports a vault, verifies, exports and checks.
 
-The design and the reasons for it are in the "Obsidian vault sync and
-versioning plan" doc. How syncing, conflicts and the safety guards work is
-in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+How syncing, conflicts and the safety guards work is in
+[docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 - [Install](docs/INSTALL.md): the server, the plugin and an empty vault
 - [Migrate](docs/MIGRATE.md): bring in an existing vault from iCloud
@@ -68,3 +67,7 @@ Pushing to `main` releases what changed, once the tests pass:
 - **Server:** `ghcr.io/matthauck/obsidian-sync:latest` (amd64), only if the
   push touches the server. If that build fails and the fix doesn't touch the
   server, start "Build and publish image" by hand, or the image stays old.
+
+## License
+
+[MIT](LICENSE)

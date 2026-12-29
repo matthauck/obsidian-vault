@@ -17,9 +17,10 @@ docker compose up -d
 curl http://localhost:8384/healthz      # ok
 ```
 
-(On your NAS you can paste it into a Custom App instead; write the full
-paths for `./data` and `./secrets`.) The image is private, so log in once
-with `docker login ghcr.io` and a token that can read packages.
+(If your NAS runs Docker apps from its web page, you can paste it in there
+instead; write the full paths for `./data` and `./secrets`.) The image is
+private, so log in once with `docker login ghcr.io` and a token that can read
+packages.
 
 The first start creates an empty vault in `data`.
 
