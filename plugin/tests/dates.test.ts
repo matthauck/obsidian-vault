@@ -308,3 +308,24 @@ it("a file replaced by one of equal size and date before it was sent isn't stuck
   await settle();
   expect(phone.u.get("a.md")).toBe("BBBB\n");
 });
+
+it("a file moved over one that can't be read at first is noticed later", async () => {
+  mac.u.set("a.md", "AAAA\n");
+  setTime(mac, "a.md", T);
+  await settle();
+  mac.u.set("b.md", "BBBB\n");
+  setTime(mac, "b.md", T);
+  mac.net.loseNext("missing", "before");
+  await expect(mac.sync()).rejects.toThrow();
+  renameSync(join(mac.a.root, "b.md"), join(mac.a.root, "a.md"));
+  const { vault } = mac.a.app;
+  const { readBinary } = vault;
+  vault.readBinary = async (f) => {
+    if (f.path === "a.md") throw new Error("EACCES");
+    return readBinary(f);
+  };
+  expect((await mac.sync()).problems.join()).toMatch(/can't be read/);
+  vault.readBinary = readBinary;
+  await settle();
+  expect(phone.u.get("a.md")).toBe("BBBB\n");
+});

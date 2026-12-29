@@ -2,6 +2,7 @@
 // became of it. Compared with the version it knew, nothing changed.
 import { rmSync } from "node:fs";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { OfflineError } from "../src/core/http";
 import { Server } from "./helpers";
 import { ObsDevice } from "./obsdev";
 
@@ -84,3 +85,40 @@ for (const [what, act] of Object.entries(change)) {
     expect(mac.u.ls()).toEqual(phone.u.ls());
   });
 }
+
+it("a renamed folder of many notes, undone elsewhere, doesn't stop this device", async () => {
+  const names = Array.from({ length: 25 }, (_, i) => `n${i}.md`);
+  for (const n of names) mac.u.set(`F/${n}`, `${n}\n`);
+  await settle();
+  const rename = (d: ObsDevice, from: string, to: string) => {
+    for (const n of names) {
+      d.u.mv(`${from}/${n}`, `${to}/${n}`);
+      d.engine.noteRename(`${from}/${n}`, `${to}/${n}`);
+    }
+  };
+  rename(phone, "F", "G");
+  phone.net.loseNext("push", "after");
+  await expect(phone.sync()).rejects.toThrow();
+  await mac.sync();
+  rename(mac, "G", "F");
+  await settle();
+  expect(phone.u.ls()).toEqual(mac.u.ls());
+  expect(phone.u.get("F/n1.md")).toBe("n1.md\n");
+});
+
+it("a server restored from before a push it had confirmed gets it again", async () => {
+  const before = s.git("rev-parse", "main").trim();
+  phone.u.set("a.md", "one\nnew text\n");
+  phone.u.set("new.md", "new\n");
+  let pushed = false;
+  phone.net.fault = (call) => {
+    if (call === "push") pushed = true;
+    else if (pushed && call === "changes") throw new OfflineError("lost");
+  };
+  await expect(phone.sync()).rejects.toThrow("lost");
+  phone.net.fault = null;
+  s.git("update-ref", "refs/heads/main", before);
+  await settle();
+  for (const t of both("a.md")) expect(t).toContain("new text");
+  expect(both("new.md")).toEqual(["new\n", "new\n"]);
+});

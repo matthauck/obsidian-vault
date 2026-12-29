@@ -254,6 +254,9 @@ export class SyncEngine {
     if (resp) {
       this.log("recovered the outcome of an interrupted push");
       this.applyResults(st, scan, sent.changes, resp, report);
+    } else if (Object.keys(st.ahead ?? {}).length) {
+      this.log("the server lost a push it had confirmed; starting over (nothing is deleted)");
+      this.forget(st);
     } else {
       // It never got there: its renames are still to be sent.
       const later = st.renames;
@@ -383,12 +386,17 @@ export class SyncEngine {
    *  applies what can be applied. */
   private async pull(st: SyncState, scan: Scan, since: string | null, report: SyncReport) {
     let resp = await this.t.changes(since);
+    let trusted = false;
     if (since !== null && !resp.full) {
       // A change of ours that another device has undone already is none
       // between `since` and now, but it is one to us.
       const listed = new Set(resp.changes.map((ch) => ch.path));
       const undone = Object.entries(st.ahead ?? {}).some(([p, was]) => !listed.has(p) && known(st, p) !== was);
-      if (undone) resp = await this.t.changes(null);
+      if (undone) {
+        // (The server knew `since`, so this is as good as what it listed.)
+        resp = await this.t.changes(null);
+        trusted = true;
+      }
     } else if (since !== null) {
       // The server doesn't know the commit we synced to: it was restored
       // from an older backup. What we have may be newer, so nothing here may
@@ -404,7 +412,7 @@ export class SyncEngine {
     if (resp.full) {
       const gone = Object.keys(st.files).filter((p) => !news[p] && !this.opts.isIgnored(p));
       const max = this.opts.maxRemoteDeletes ?? 20;
-      if (gone.length > max) {
+      if (gone.length > max && !trusted) {
         throw new StoppedError(`the server's file list would remove ${gone.length} files here; stopping to be safe`);
       }
       for (const path of gone) news[path] = { blob: null };
@@ -468,7 +476,9 @@ export class SyncEngine {
     const rec = st.files[path];
     const loc = scan.get(path);
     if (want.blob === null) {
-      if (!rec) return true; // never synced here: keep it (a local new file gets pushed)
+      // Never synced here: keep it (a local new file gets pushed), unless it
+      // is what is left of a download, which is yet to be completed.
+      if (!rec) return !st.writing?.[path];
       if (loc) {
         if (loc.sha256 !== rec.sha256) return false; // edited here: the edit goes out in the push
         if (!(await this.unchangedSinceScan(path, scan))) return false;
@@ -575,6 +585,7 @@ export class SyncEngine {
       if (this.untouchable.has(path)) continue;
       const done = () => delete st.writing?.[path];
       const loc = scan.get(path);
+      if (!loc && !st.files[path] && (await this.fs.stat(this.disk(path)))) continue; // not listed yet
       if (!loc || loc.sha256 === st.files[path]?.sha256 || loc.size >= want.size) {
         done();
         continue;

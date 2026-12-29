@@ -290,3 +290,48 @@ it("a big write fails, and the note changes before the sync lists everything aga
   await settle();
   for (const x of both("a.md")) expect(x === big("three")).toBe(true);
 });
+
+it("a new note is torn, and deleted between the two listings of one sync", async () => {
+  mac.u.set("k.md", "k\n");
+  await settle();
+  mac.u.set("n.md", lines);
+  await mac.sync();
+  const mend = tear(150);
+  (phone.engine as unknown as { opts: { scope: string } }).opts.scope = "new";
+  const t = (phone.engine as unknown as { t: { changes: (x: string | null) => Promise<unknown> } }).t;
+  const changes = t.changes.bind(t);
+  let n = 0;
+  t.changes = async (since) => {
+    if (n++ === 1) {
+      mac.u.rm("n.md");
+      await mac.sync();
+    }
+    return changes(since);
+  };
+  await phone.sync();
+  mend();
+  await settle();
+  for (const d of [mac, phone]) expect(d.u.ls()).toEqual(["k.md"]);
+});
+
+for (const how of ["changed", "deleted"]) {
+  it(`a torn new note that Obsidian lists only later, ${how} elsewhere`, async () => {
+    mac.u.set("k.md", "k\n");
+    await settle();
+    mac.u.set("n.md", lines);
+    await mac.sync();
+    phone.u.set("mine.md", "mine\n");
+    const { vault } = phone.a.app;
+    const { getFiles } = vault;
+    vault.getFiles = () => getFiles().filter((f) => f.path !== "n.md");
+    const mend = tear(150);
+    await phone.sync();
+    mend();
+    if (how === "changed") mac.u.set("n.md", third);
+    else mac.u.rm("n.md");
+    await mac.sync();
+    vault.getFiles = getFiles;
+    await settle();
+    expect(both("n.md")).toEqual(Array(2).fill(how === "changed" ? third : undefined));
+  });
+}
