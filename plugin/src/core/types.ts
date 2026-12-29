@@ -91,6 +91,9 @@ export interface SyncState {
   /** Remote changes known here but not (yet) applied. Written down before
    *  the first file is touched. */
   todo: Record<string, RemoteFile>;
+  /** Versions whose writing here began and may not have ended: the file may
+   *  hold only the first part of one. That is no edit (see settleTorn). */
+  writing?: Record<string, RemoteFile & { size: number }>;
   /** When a sync last finished (ms since 1970). */
   lastSync?: number;
   /** Renames seen in Obsidian since the last push (from -> to). */

@@ -269,3 +269,17 @@ it("a full disk halfway a download doesn't put a torn note in the open editor", 
   await settle();
   for (const d of [mac, phone]) expect(d.u.get("a.md")).toBe(old.replace("line 3\n", "line 3 edited on the mac\n") + "typed\n");
 });
+
+it("another file that takes the place, size and date of one moved away is sent", async () => {
+  mac.u.set("a.md", "AAAA\n");
+  mac.engine.noteRename("x", "a.md");
+  setTime(mac, "a.md", T);
+  await mac.sync();
+  mac.u.mv("a.md", "b.md");
+  await mac.sync();
+  mac.u.set("a.md", "CCCC\n");
+  setTime(mac, "a.md", T);
+  await settle();
+  expect(phone.u.get("a.md")).toBe("CCCC\n");
+  expect(phone.u.get("b.md")).toBe("AAAA\n");
+});

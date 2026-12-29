@@ -81,6 +81,9 @@ const SAVE_EVERY = 100;
  *  and too big to hold twice in a phone's memory. */
 const BIG = 5 * 1024 * 1024;
 
+/** Shorter files are written in one piece (on a Mac). */
+const PIECE = 512 * 1024;
+
 /** By then an open editor has saved (after 2 s) or taken over a download. */
 export const EDITOR_SETTLES_MS = 4000;
 const MAX_PREV = 8;
@@ -90,6 +93,9 @@ export class SyncEngine {
   private pendingRenames: { from: string; to: string }[] = [];
   /** path -> hash of untracked files, so they aren't re-read every sync. */
   private hashCache = new Map<string, Local>();
+  /** Records to `check` whose file was already gone at the last scan. What
+   *  it was moved over has been read since. */
+  private gone = new Set<string>();
   private maxUpload = Infinity;
   /** Files that are there but can't be read or synced: neither edits nor
    *  deletes, so they are left alone. */
@@ -141,6 +147,7 @@ export class SyncEngine {
     const st = await this.loadState();
     const fresh = emptyState();
     fresh.serverId = st.serverId;
+    fresh.writing = st.writing;
     this.state = fresh;
     this.hashCache.clear();
     await this.store.save(fresh);
@@ -197,6 +204,7 @@ export class SyncEngine {
     }
 
     let scan = await this.scan(st, report);
+    await this.settleTorn(st, scan, report);
     await this.adoptFinished(st, scan);
     await this.settleInflight(st, scan, report);
     await this.pull(st, scan, st.head, report);
@@ -211,6 +219,7 @@ export class SyncEngine {
       this.applyResults(st, scan, sent.changes, sent.resp, report);
       // Pick up what the push did, and anything another device committed.
       scan = await this.scan(st, report);
+      await this.settleTorn(st, scan, report);
       await this.pull(st, scan, st.head, report);
     }
     // Keep only renames that still have to be sent (the file is held back).
@@ -264,7 +273,8 @@ export class SyncEngine {
       files.map((f) => f.path),
     );
     const synced = new Map([...this.onDisk].map(([s, disk]) => [disk, s]));
-    const alike = this.lookAlikes(st);
+    const listed = new Set(files.map((f) => synced.get(f.path) ?? f.path));
+    const alike = this.lookAlikes(st, listed);
     for (const f of files) {
       const path = synced.get(f.path) ?? f.path;
       const invalid = invalidPath(path);
@@ -303,6 +313,9 @@ export class SyncEngine {
       }
       scan.set(path, { size: f.size, mtime: f.mtime, ctime: f.ctime, sha256: sha });
     }
+    // What files that are gone looked like has served its purpose now.
+    for (const p of [...this.hashCache.keys()]) if (!listed.has(p)) this.hashCache.delete(p);
+    this.gone = new Set(Object.keys(st.files).filter((p) => st.files[p].check && !listed.has(p)));
     return scan;
   }
 
@@ -312,7 +325,7 @@ export class SyncEngine {
    * Obsidian. Files that a script or an unzip made can share a time, now that
    * dates are kept. (Copies of one file are no problem, and not read again.)
    */
-  private lookAlikes(st: SyncState): Set<string> {
+  private lookAlikes(st: SyncState, listed: Set<string>): Set<string> {
     const content = new Map<string, string>();
     const alike = new Set<string>();
     const see = (f: { size: number; mtime: number }, what: string) => {
@@ -321,7 +334,10 @@ export class SyncEngine {
       if (other === undefined) content.set(k, what);
       else if (other !== what) alike.add(k);
     };
-    for (const [p, rec] of Object.entries(st.files)) see(rec, rec.check ? `? ${p}` : rec.sha256);
+    for (const [p, rec] of Object.entries(st.files)) {
+      if (rec.check && this.gone.has(p) && !listed.has(p)) continue;
+      see(rec, rec.check ? `? ${p}` : rec.sha256);
+    }
     for (const c of this.hashCache.values()) see(c, c.sha256);
     return alike;
   }
@@ -521,9 +537,55 @@ export class SyncEngine {
    */
   private async repairTorn(st: SyncState, scan: Scan, path: string, want: RemoteFile, loc: Local): Promise<boolean> {
     if (!want.size || loc.size >= want.size) return false;
-    const data = await this.download(path, want);
-    if ((await sha256Hex(data.slice(0, loc.size))) !== loc.sha256) return false;
-    return this.write(st, scan, path, want, data);
+    try {
+      const data = await this.download(path, want);
+      if ((await sha256Hex(data.slice(0, loc.size))) !== loc.sha256) return false;
+      return await this.write(st, scan, path, want, data);
+    } catch (e) {
+      this.leaveAlone(scan, path); // it may be torn; it isn't sent until that is known
+      throw e;
+    }
+  }
+
+  /**
+   * Finishes writes that failed or were cut off, with the version they were
+   * of: the server may have another one by now, and what is here would look
+   * like an edit that removed the rest. Once whole, the file is as if the
+   * write had worked, and syncing goes on from there.
+   */
+  private async settleTorn(st: SyncState, scan: Scan, report: SyncReport) {
+    for (const [path, want] of Object.entries(st.writing ?? {})) {
+      if (this.untouchable.has(path)) continue;
+      const done = () => delete st.writing?.[path];
+      const loc = scan.get(path);
+      if (!loc || loc.sha256 === st.files[path]?.sha256 || loc.size >= want.size) {
+        done();
+        continue;
+      }
+      try {
+        const data = await this.download(path, want);
+        if ((await sha256Hex(data.slice(0, loc.size))) !== loc.sha256) {
+          done(); // edited here
+          continue;
+        }
+        if (!(await this.write(st, scan, path, want, data))) this.leaveAlone(scan, path);
+        // Starting over, nothing here may count as older than the server's.
+        else if (st.head === null) delete st.files[path];
+      } catch (e) {
+        if (stopsSync(e)) throw e;
+        if (e instanceof ServerError && e.status === 404) {
+          done(); // the server doesn't have that version any more
+          continue;
+        }
+        this.leaveAlone(scan, path);
+        addProblem(report, path, `it was only partly written, and can't be completed (${message(e)})`);
+      }
+    }
+  }
+
+  private leaveAlone(scan: Scan, path: string) {
+    scan.delete(path);
+    this.untouchable.add(path);
   }
 
   private async download(path: string, want: RemoteFile): Promise<ArrayBuffer> {
@@ -539,6 +601,13 @@ export class SyncEngine {
   private async write(st: SyncState, scan: Scan, path: string, want: RemoteFile, data: ArrayBuffer): Promise<boolean> {
     const loc = scan.get(path);
     const disk = this.disk(path);
+    const writing = (st.writing ??= {});
+    if (loc && data.byteLength > PIECE) {
+      // Also if we are killed. (Smaller ones, and new ones, only matter if
+      // writing fails: saving the state for each would take too long.)
+      writing[path] = { ...want, size: data.byteLength };
+      await this.store.save(st);
+    }
     let expect: ArrayBuffer | null | "unchecked" = null;
     if (loc && loc.size >= BIG) {
       if (!(await this.unchangedSinceScan(path, scan))) return false;
@@ -550,7 +619,9 @@ export class SyncEngine {
     }
     this.goOn();
     this.opts.onLocalWrite?.(disk);
+    writing[path] = { ...want, size: data.byteLength };
     const stat = await this.fs.write(disk, data, expect, { mtime: want.mtime, ctime: want.ctime });
+    delete writing[path];
     if (!stat) return false;
     const sha256 = await sha256Hex(data);
     // The stat may already be that of a save by the user right after our
@@ -671,8 +742,10 @@ export class SyncEngine {
         try {
           const data = await this.fs.read(this.disk(path));
           // Edited since the scan: it goes out with the next sync.
-          if ((await sha256Hex(data)) !== sha) failed.add(sha);
-          else await this.t.upload(sha, data);
+          if ((await sha256Hex(data)) !== sha) {
+            failed.add(sha);
+            this.hashCache.delete(path);
+          } else await this.t.upload(sha, data);
         } catch (e) {
           if (stopsSync(e)) throw e;
           failed.add(sha);
