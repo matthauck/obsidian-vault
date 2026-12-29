@@ -205,7 +205,7 @@ so check first.
 2. Make a key on the NAS and add its public half as a deploy key with write
    access on that repo:
    ```bash
-   ssh-keygen -t ed25519 -N '' -C vaultd -f /srv/vaultd/secrets/notes_deploy_key
+   ssh-keygen -t ecdsa -b 384 -N '' -C vaultd -f /srv/vaultd/secrets/notes_deploy_key
    ```
 3. Add to vaultd's compose:
    ```yaml
