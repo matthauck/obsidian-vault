@@ -1,4 +1,4 @@
-# obsidian-sync
+# obsidian-vault
 
 Self-hosted sync for one Obsidian vault across iPhone and Mac, with every
 change kept in git.
@@ -31,7 +31,7 @@ plugin/src/core/      sync engine, pure TypeScript
 plugin/src/obsidian/  Obsidian adapter, settings, status bar
 plugin/tests/         unit, end-to-end and randomized tests against a real vaultd
 manifest.json         the plugin's manifest (at the root, where BRAT looks)
-Dockerfile            image published to ghcr.io/matthauck/obsidian-sync
+Dockerfile            image published to ghcr.io/matthauck/obsidian-vault
 ```
 
 ## Develop
@@ -64,10 +64,12 @@ Pushing to `main` releases what changed, once the tests pass:
   offers as an update. The patch version is bumped in a commit to `main`, so
   pull before your next change. For a bigger step, set the version in
   `manifest.json` yourself (e.g. `0.2.0`).
-- **Server:** `ghcr.io/matthauck/obsidian-sync:latest` (amd64), only if the
+- **Server:** `ghcr.io/matthauck/obsidian-vault:latest` (amd64), only if the
   push touches the server. If that build fails and the fix doesn't touch the
   server, start "Build and publish image" by hand, or the image stays old.
 
 ## License
 
 [MIT](LICENSE)
+
+This is an independent project, not affiliated with Obsidian or its Sync service.

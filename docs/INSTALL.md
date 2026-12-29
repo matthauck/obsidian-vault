@@ -64,8 +64,8 @@ On each device, in a **new, empty vault outside iCloud** (on the iPhone,
 leave "Store in iCloud" off):
 
 1. Install BRAT from Community plugins. In its settings add a GitHub token
-   with read-only Contents access to `matthauck/obsidian-sync`, as the repo is
-   private. Then choose "Add beta plugin" and enter `matthauck/obsidian-sync`.
+   with read-only Contents access to `matthauck/obsidian-vault`, as the repo is
+   private. Then choose "Add beta plugin" and enter `matthauck/obsidian-vault`.
 2. In Vault Sync's settings enter the server URL and the device's token, and
    press Check.
 

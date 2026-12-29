@@ -42,7 +42,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/matthauck/obsidian-sync:latest
-            ghcr.io/matthauck/obsidian-sync:${{ github.sha }}
+            ghcr.io/matthauck/obsidian-vault:latest
+            ghcr.io/matthauck/obsidian-vault:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

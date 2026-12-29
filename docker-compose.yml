@@ -2,7 +2,7 @@
 # proxy should reach the port: it is plain HTTP.
 services:
   vaultd:
-    image: ghcr.io/matthauck/obsidian-sync:latest
+    image: ghcr.io/matthauck/obsidian-vault:latest
     container_name: vaultd
     restart: unless-stopped
     ports:
