@@ -19,9 +19,7 @@ curl http://localhost:8384/healthz      # ok
 ```
 
 (If your NAS runs Docker apps from its web page, you can paste it in there
-instead; write the full paths for `./data` and `./secrets`.) The image is
-private, so log in once with `docker login ghcr.io` and a token that can read
-packages.
+instead; write the full paths for `./data` and `./secrets`.)
 
 The first start creates an empty vault in `data`. vaultd doesn't run as root,
 so anything you put in these two folders yourself has to belong to 10001 too.
@@ -63,9 +61,8 @@ Each prints a token, once. Use a token on one device and in one vault only.
 On each device, in a **new, empty vault outside iCloud** (on the iPhone,
 leave "Store in iCloud" off):
 
-1. Install BRAT from Community plugins. In its settings add a GitHub token
-   with read-only Contents access to `matthauck/obsidian-vault`, as the repo is
-   private. Then choose "Add beta plugin" and enter `matthauck/obsidian-vault`.
+1. Install BRAT from Community plugins. In its settings choose "Add beta
+   plugin" and enter `matthauck/obsidian-vault`.
 2. In Vault Sync's settings enter the server URL and the device's token, and
    press Check.
 
