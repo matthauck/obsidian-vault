@@ -17,6 +17,10 @@ export const normalizePath = (o: string) => {
 };
 export const requestUrl = async () => { throw new Error("n/a"); };
 
+// On a Mac, setting an earlier modification date takes the creation date along.
+// Linux, where these tests run too, leaves it.
+const created = (s: fs.Stats) => Math.round(Math.min(s.birthtimeMs, s.mtimeMs));
+
 export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
   type E = { type: "file" | "folder"; real: string; size: number; mtime: number; ctime: number };
   const hidden = (p: string) => p.split("/").some((x) => x.startsWith("."));
@@ -26,7 +30,7 @@ export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
       for (const n of fs.readdirSync(P.join(root, d))) {
         const real = d ? d + "/" + n : n;
         const st = fs.statSync(P.join(root, real));
-        m.set(normalizePath(real), { type: st.isDirectory() ? "folder" : "file", real, size: st.size, mtime: Math.round(st.mtimeMs), ctime: Math.round(st.birthtimeMs) });
+        m.set(normalizePath(real), { type: st.isDirectory() ? "folder" : "file", real, size: st.size, mtime: Math.round(st.mtimeMs), ctime: created(st) });
         if (st.isDirectory()) walk(real);
       }
     };
@@ -54,7 +58,7 @@ export function makeApp(root = mkdtempSync(P.join(tmpdir(), "obsvault-"))) {
   const adapter = {
     exists: async (p: string) => fs.existsSync(full(p)),
     stat: async (p: string) => {
-      try { const s = fs.statSync(full(p)); return { type: s.isDirectory() ? "folder" : "file", size: s.size, mtime: Math.round(s.mtimeMs), ctime: Math.round(s.birthtimeMs) }; }
+      try { const s = fs.statSync(full(p)); return { type: s.isDirectory() ? "folder" : "file", size: s.size, mtime: Math.round(s.mtimeMs), ctime: created(s) }; }
       catch (e: any) { if (e.code === "ENOENT") return null; throw e; }
     },
     list: async (p: string) => {
