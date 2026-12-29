@@ -1,6 +1,6 @@
 // The engine through the real Obsidian adapter: saves by an open editor,
 // unreadable files, a big download cut off, and things in the way.
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { Server } from "./helpers";
@@ -210,4 +210,22 @@ it("a folder that became a file here holds up nothing", async () => {
   await phone.sync();
   expect(onServer("ok.md")).toBe("ok\n");
   expect(onServer("F")).toBe("a file\n");
+});
+
+it("two files of the same size and time that swap names", async () => {
+  const at = new Date(1_700_000_000_000);
+  for (const [p, t] of [["a.bin", "\0one"], ["b.bin", "\0two"]]) {
+    mac.u.set(p, t);
+    utimesSync(join(mac.a.root, p), at, at);
+  }
+  await settle();
+  for (const [from, to] of [["a.bin", "tmp"], ["b.bin", "a.bin"], ["tmp", "b.bin"]]) {
+    mac.u.mv(from, to);
+    mac.engine.noteRename(from, to);
+  }
+  await settle();
+  for (const d of [mac, phone]) {
+    expect(d.u.get("a.bin")).toBe("\0two");
+    expect(d.u.get("b.bin")).toBe("\0one");
+  }
 });

@@ -186,7 +186,14 @@ export class SyncEngine {
       await this.store.save(st);
     }
     st.serverId = hello.server_id;
-    for (const r of this.pendingRenames.splice(0)) addRename(st, r.from, r.to);
+    for (const r of this.pendingRenames.splice(0)) {
+      addRename(st, r.from, r.to);
+      // Two files that swapped names can have the same size and time.
+      for (const p of [r.from, r.to]) {
+        this.hashCache.delete(p);
+        if (st.files[p]) st.files[p].size = -1;
+      }
+    }
 
     let scan = await this.scan(st, report);
     await this.adoptFinished(st, scan);
