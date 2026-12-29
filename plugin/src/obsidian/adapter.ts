@@ -104,14 +104,16 @@ export class ObsidianFs implements VaultFs {
       await write();
     } catch (e) {
       if (!dates.mtime && !dates.ctime) throw e;
+      // (If the write itself failed, the editor must not see what is left of
+      // the file: it still has the whole old text.)
+      const now = await this.app.vault.adapter.readBinary(path).catch(() => null);
+      if (!now || !equal(now, data)) throw e;
       if (file) {
         const { vault } = this.app;
         // Changes nothing, but makes Obsidian remember what is on disk.
         if (asText(data) !== null) await vault.process(file, (now) => now);
         vault.trigger("modify", file); // the editor reads it again
       }
-      const now = await this.app.vault.adapter.readBinary(path).catch(() => null);
-      if (!now || !equal(now, data)) throw e;
     }
   }
 

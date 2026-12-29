@@ -204,3 +204,68 @@ it("where dates can't be set, an open editor still gets the new text", async () 
   await phone.sync();
   expect(await shown.at(-1)).toBe("two!\n");
 });
+
+it("also when the moved file had only just arrived, or been renamed", async () => {
+  mac.u.set("a.md", "AAAA\n");
+  setTime(mac, "a.md", T);
+  await settle();
+  phone.u.set("b.md", "BBBB\n");
+  setTime(phone, "b.md", T);
+  await phone.sync();
+  await mac.sync();
+  const at = (p: string) => join(mac.a.root, p);
+  renameSync(at("b.md"), at("a.md"));
+  await settle();
+  expect(phone.u.ls()).toEqual(["a.md"]);
+  expect(phone.u.get("a.md")).toBe("BBBB\n");
+
+  mac.u.set("c.md", "CCCC\n");
+  setTime(mac, "c.md", T);
+  await settle();
+  mac.u.mv("c.md", "d.md");
+  mac.engine.noteRename("c.md", "d.md");
+  renameSync(at("d.md"), at("a.md"));
+  await settle();
+  expect(phone.u.ls()).toEqual(["a.md"]);
+  expect(phone.u.get("a.md")).toBe("CCCC\n");
+});
+
+it("copies of one file aren't read again at every sync", async () => {
+  for (const p of ["v.mov", "v copy.mov", "w.mov"]) {
+    mac.u.set(p, p === "w.mov" ? "\0other" : "\0video");
+    setTime(mac, p, p === "w.mov" ? T + 5000 : T);
+  }
+  await settle();
+  const { vault } = mac.a.app;
+  const read = vault.readBinary;
+  let reads = 0;
+  vault.readBinary = (f) => (reads++, read(f));
+  await mac.sync();
+  expect(reads).toBe(0);
+});
+
+it("a full disk halfway a download doesn't put a torn note in the open editor", async () => {
+  const old = Array.from({ length: 40 }, (_, i) => `line ${i}\n`).join("");
+  mac.u.set("a.md", old);
+  await settle();
+  const { vault } = phone.a.app;
+  const { adapter } = vault;
+  let editor = await vault.cachedRead(vault.getAbstractFileByPath("a.md") as never);
+  phone.a.listeners.push((f) => { editor = readFileSync(join(phone.a.root, f.path), "utf8"); });
+  mac.u.set("a.md", old.replace("line 3\n", "line 3 edited on the mac\n"));
+  await mac.sync();
+  const real = adapter.process;
+  adapter.process = async (p, fn, o) => {
+    const now = readFileSync(join(phone.a.root, p), "utf8");
+    const next = fn(now);
+    if (next === now) return now;
+    writeFileSync(join(phone.a.root, p), next.slice(0, 150));
+    throw new Error("ENOSPC: no space left on device, write");
+  };
+  expect((await phone.sync()).problems.join()).toMatch(/ENOSPC/);
+  adapter.process = real;
+  expect(editor).toBe(old);
+  phone.u.set("a.md", editor + "typed\n");
+  await settle();
+  for (const d of [mac, phone]) expect(d.u.get("a.md")).toBe(old.replace("line 3\n", "line 3 edited on the mac\n") + "typed\n");
+});

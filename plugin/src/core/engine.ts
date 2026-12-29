@@ -18,7 +18,7 @@ import { gitBlobSha1, sha256Hex } from "./hash";
 import { canonical, invalidPath } from "./ignore";
 import { OfflineError, ServerError } from "./http";
 import { PROTOCOL_VERSION, type ChangesResponse, type FileDates, type KnownDates, type PushChange, type PushResponse } from "./protocol";
-import { emptyState, type FileRecord, type FileStat, type RemoteFile, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
+import { emptyState, type FileRecord, type RemoteFile, type StateStore, type SyncState, type Transport, type VaultFs } from "./types";
 
 export { OfflineError, ServerError };
 
@@ -192,7 +192,7 @@ export class SyncEngine {
       // Two files that swapped names can have the same size and time.
       for (const p of [r.from, r.to]) {
         this.hashCache.delete(p);
-        if (st.files[p]) st.files[p].size = -1;
+        if (st.files[p]) st.files[p].check = true;
       }
     }
 
@@ -264,7 +264,7 @@ export class SyncEngine {
       files.map((f) => f.path),
     );
     const synced = new Map([...this.onDisk].map(([s, disk]) => [disk, s]));
-    const alike = this.lookAlikes(st, files, synced);
+    const alike = this.lookAlikes(st);
     for (const f of files) {
       const path = synced.get(f.path) ?? f.path;
       const invalid = invalidPath(path);
@@ -277,7 +277,7 @@ export class SyncEngine {
       const cached = this.hashCache.get(path);
       let sha: string;
       const unique = !alike.has(stamp(f));
-      if (unique && rec && rec.size === f.size && rec.mtime === f.mtime) sha = rec.sha256;
+      if (unique && rec && !rec.check && rec.size === f.size && rec.mtime === f.mtime) sha = rec.sha256;
       else if (unique && cached && cached.size === f.size && cached.mtime === f.mtime) sha = cached.sha256;
       else {
         try {
@@ -294,6 +294,7 @@ export class SyncEngine {
       if (rec && rec.sha256 === sha) {
         rec.size = f.size;
         rec.mtime = f.mtime;
+        delete rec.check;
         // (A clock set back must not keep it forever.)
         if (rec.prevAt !== undefined && Math.abs(Date.now() - rec.prevAt) >= EDITOR_SETTLES_MS) {
           delete rec.prev;
@@ -306,22 +307,22 @@ export class SyncEngine {
   }
 
   /**
-   * Size and time tell whether a file changed, but not when another file has
-   * the same: that one may have been moved here outside Obsidian. Files that
-   * a script or an unzip made can share a time, now that dates are kept.
+   * Size and time tell whether a file changed, but not when another file with
+   * other content has the same: that one may have been moved here outside
+   * Obsidian. Files that a script or an unzip made can share a time, now that
+   * dates are kept. (Copies of one file are no problem, and not read again.)
    */
-  private lookAlikes(st: SyncState, files: FileStat[], synced: Map<string, string>): Set<string> {
-    const owner = new Map<string, string>();
+  private lookAlikes(st: SyncState): Set<string> {
+    const content = new Map<string, string>();
     const alike = new Set<string>();
-    const see = (path: string, f: { size: number; mtime: number }) => {
+    const see = (f: { size: number; mtime: number }, what: string) => {
       const k = stamp(f);
-      const o = owner.get(k);
-      if (o === undefined) owner.set(k, path);
-      else if (o !== path) alike.add(k);
+      const other = content.get(k);
+      if (other === undefined) content.set(k, what);
+      else if (other !== what) alike.add(k);
     };
-    for (const f of files) see(synced.get(f.path) ?? f.path, f);
-    for (const [p, rec] of Object.entries(st.files)) if (rec.size >= 0) see(p, rec);
-    for (const [p, c] of this.hashCache) see(p, c);
+    for (const [p, rec] of Object.entries(st.files)) see(rec, rec.check ? `? ${p}` : rec.sha256);
+    for (const c of this.hashCache.values()) see(c, c.sha256);
     return alike;
   }
 
@@ -556,7 +557,7 @@ export class SyncEngine {
     // write. Not trusting it makes the next scan look at the content.
     const trust = data.byteLength >= BIG && stat.size === data.byteLength;
     const old = st.files[path];
-    st.files[path] = { blob: want.blob as string, sha256, size: trust ? stat.size : -1, mtime: trust ? stat.mtime : -1 };
+    st.files[path] = { blob: want.blob as string, sha256, size: stat.size, mtime: stat.mtime, ...(trust ? {} : { check: true }) };
     if (old && loc && !want.lfs) {
       // (Of several downloads in a row, the editor may have missed them all.)
       const again = old.prevAt !== undefined && Math.abs(Date.now() - old.prevAt) < EDITOR_SETTLES_MS;

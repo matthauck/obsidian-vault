@@ -55,6 +55,8 @@ export interface FileRecord {
   /** Local size and mtime when recorded, to skip re-hashing. */
   size: number;
   mtime: number;
+  /** Hash the file at the next scan, even if size and mtime still fit. */
+  check?: boolean;
   /**
    * Set when a download replaced the text here, until the file is seen
    * unchanged a moment later: the blobs from before it, and when. An open
