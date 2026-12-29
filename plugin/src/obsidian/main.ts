@@ -125,12 +125,9 @@ export default class VaultSyncPlugin extends Plugin {
     if (!this.engine) {
       const s = this.settings;
       const dir = `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
-      this.engine = new SyncEngine(new ObsidianFs(this.app, s.syncConfigDir), this.transport(), new PluginStateStore(this.app, dir), {
-        isIgnored: makeIgnore(this.app.vault.configDir, s.extraIgnore.split("\n"), {
-          configDir: s.syncConfigDir,
-          pluginSettings: s.syncPluginSettings,
-        }),
-        scope: JSON.stringify([s.syncConfigDir, s.syncPluginSettings, s.extraIgnore]),
+      this.engine = new SyncEngine(new ObsidianFs(this.app), this.transport(), new PluginStateStore(this.app, dir), {
+        isIgnored: makeIgnore(s.extraIgnore.split("\n")),
+        scope: JSON.stringify([s.extraIgnore]),
         log: (m) => console.log(`[vaultsync] ${m}`),
         onLocalWrite: (p) => this.ourWrites.set(p, Date.now()),
       });

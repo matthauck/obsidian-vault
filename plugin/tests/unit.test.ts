@@ -16,25 +16,23 @@ describe("hashes", () => {
 });
 
 describe("ignore rules", () => {
-  const ig = makeIgnore(".obsidian", ["Private/", "*.tmp", "Daily/**/draft-*.md"]);
+  const ig = makeIgnore(["Private/", "*.tmp", "Daily/**/draft-*.md"]);
   it.each([
     ["Notes/a.md", false],
-    [".obsidian/app.json", false],
-    [".obsidian/plugins/dataview/main.js", false],
-    [".obsidian/workspace.json", true],
-    [".obsidian/workspace-mobile.json", true],
+    ["plugins/main.js", false],
+    [".obsidian/app.json", true],
+    [".obsidian/plugins/dataview/main.js", true],
     [".obsidian/plugins/vaultsync/data.json", true],
-    [".obsidian/plugins/vaultsync/state.json", true],
-    [".obsidian/plugins/dataview/data.json", true],
-    [".obsidian/plugins/dataview/sub/data.json", false],
-    [".obsidian/data.json", false],
-    [".obsidian/cache/x", true],
+    [".Obsidian/plugins/dataview/main.js", true],
+    [".obsidian-mobile/app.json", true],
+    ["\u200c.obsidian/app.json", true],
     [".trash/old.md", true],
     [".git/config", true],
     ["Notes/.hidden.md", true],
     [".DS_Store", true],
     ["Folder/.DS_Store", true],
     ["a.md.icloud", true],
+    ["Folder/Thumbs.db", true],
     [".gitattributes", true],
     ["Private/secret.md", true],
     ["Privateer.md", false],
@@ -43,18 +41,6 @@ describe("ignore rules", () => {
     ["Daily/2026/12/final.md", false],
   ])("%s -> %s", (p, want) => {
     expect(ig(p)).toBe(want);
-  });
-
-  it("plugin settings are opt-in, and never BRAT's", () => {
-    const on = makeIgnore(".obsidian", [], { pluginSettings: true });
-    expect(on(".obsidian/plugins/dataview/data.json")).toBe(false);
-    expect(on(".obsidian/plugins/obsidian42-brat/data.json")).toBe(true);
-  });
-
-  it("the settings folder can be left out", () => {
-    const off = makeIgnore(".obsidian", [], { configDir: false });
-    expect(off(".obsidian/app.json")).toBe(true);
-    expect(off("Notes/a.md")).toBe(false);
   });
 
   it("names the server refuses", () => {

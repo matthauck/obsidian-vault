@@ -237,7 +237,7 @@ export class Device {
     this.fs.failAfterWrites = null;
     this.fs.onKill = () => die(this);
     this.engine = new SyncEngine(this.fs, this.net, this.store, {
-      isIgnored: makeIgnore(".obsidian"),
+      isIgnored: makeIgnore(),
       log: (m) => this.log.push(m),
       ...opts,
     });

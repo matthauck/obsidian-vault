@@ -8,10 +8,6 @@ export interface Settings {
   intervalSec: number;
   /** Seconds to wait after an edit before syncing it. */
   debounceSec: number;
-  /** Sync the settings folder (themes, plugins, hotkeys). */
-  syncConfigDir: boolean;
-  /** Also sync other plugins' data.json, which may hold their tokens. */
-  syncPluginSettings: boolean;
   /** Extra paths to leave out, one glob per line. */
   extraIgnore: string;
 }
@@ -21,8 +17,6 @@ export const DEFAULT_SETTINGS: Settings = {
   token: "",
   intervalSec: 60,
   debounceSec: 5,
-  syncConfigDir: true,
-  syncPluginSettings: false,
   extraIgnore: "",
 };
 
@@ -91,31 +85,8 @@ export class SettingsTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Sync the settings folder")
-      .setDesc("Themes, plugin files, hotkeys and app settings. Window layout and which plugins are turned on are never synced.")
-      .addToggle((t) =>
-        t.setValue(s.syncConfigDir).onChange(async (v) => {
-          s.syncConfigDir = v;
-          await this.plugin.saveSettings();
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Sync other plugins' settings")
-      .setDesc(
-        "Each plugin's data.json. Off by default because plugins keep tokens and passwords there, and everything synced " +
-          "stays in the server's history and its GitHub mirror. BRAT's settings are never synced.",
-      )
-      .addToggle((t) =>
-        t.setValue(s.syncPluginSettings).onChange(async (v) => {
-          s.syncPluginSettings = v;
-          await this.plugin.saveSettings();
-        }),
-      );
-
-    new Setting(containerEl)
       .setName("Leave out")
-      .setDesc("One pattern per line. `*` within a folder, `**` across folders, `Folder/` for a whole folder.")
+      .setDesc("Settings, themes and plugins are never synced. To leave out more, write one pattern per line. `*` within a folder, `**` across folders, `Folder/` for a whole folder.")
       .addTextArea((t) =>
         t.setValue(s.extraIgnore).onChange(async (v) => {
           s.extraIgnore = v;

@@ -31,10 +31,6 @@ enum Cmd {
         /// Name recorded as the commit's author.
         #[arg(long, default_value = "import")]
         device: String,
-        /// Also take other plugins' settings (data.json), which often hold
-        /// tokens. Matches the plugin's "Sync other plugins' settings".
-        #[arg(long)]
-        plugin_settings: bool,
         /// Go ahead although symbolic links are left out.
         #[arg(long)]
         skip_symlinks: bool,
@@ -54,9 +50,6 @@ enum Cmd {
         folder: PathBuf,
         #[arg(long, default_value = "main")]
         rev: String,
-        /// Also compare other plugins' settings (data.json).
-        #[arg(long)]
-        plugin_settings: bool,
         /// Don't count symbolic links in the folder as differences.
         #[arg(long)]
         skip_symlinks: bool,
@@ -120,7 +113,6 @@ fn main() -> Result<()> {
         Cmd::Import {
             folder,
             device,
-            plugin_settings,
             skip_symlinks,
             overwrite,
             dates,
@@ -129,20 +121,18 @@ fn main() -> Result<()> {
             if !overwrite && vault.tree()?.keys().any(|p| !paths::is_server_managed(p)) {
                 bail!("the server already has notes, maybe newer than this folder; pass --overwrite to replace them with the folder's versions");
             }
-            let files = vault_files(&folder, plugin_settings, skip_symlinks)?;
+            let files = vault_files(&folder, skip_symlinks)?;
             let dates = dates.map(|p| read_dates(&p)).transpose()?;
             import(&vault, &folder, &device, files, dates)?
         }
         Cmd::Verify {
             folder,
             rev,
-            plugin_settings,
             skip_symlinks,
         } => verify(
             &Vault::open(&cli.data)?,
             &rev,
-            plugin_settings,
-            vault_files(&folder, plugin_settings, skip_symlinks)?,
+            vault_files(&folder, skip_symlinks)?,
         )?,
         Cmd::Export { dest, rev } => {
             if dest.exists() && std::fs::read_dir(&dest)?.next().is_some() {
@@ -178,14 +168,9 @@ fn main() -> Result<()> {
 
 /// Files of a vault folder that vaultd should hold, by the path the server
 /// stores them under. Prints what is renamed or left out.
-fn vault_files(
-    folder: &Path,
-    plugin_settings: bool,
-    skip_symlinks: bool,
-) -> Result<BTreeMap<String, PathBuf>> {
+fn vault_files(folder: &Path, skip_symlinks: bool) -> Result<BTreeMap<String, PathBuf>> {
     let mut w = Walk {
         root: folder,
-        plugin_settings,
         files: BTreeMap::new(),
         renamed: vec![],
         links: vec![],
@@ -209,7 +194,6 @@ fn vault_files(
 
 struct Walk<'a> {
     root: &'a Path,
-    plugin_settings: bool,
     files: BTreeMap<String, PathBuf>,
     renamed: Vec<(String, String)>,
     links: Vec<String>,
@@ -228,7 +212,7 @@ impl Walk<'_> {
                 .with_context(|| format!("{} is not valid UTF-8; rename it", p.display()))?
                 .to_string();
             let rel = paths::canonical(&raw);
-            if skip(&rel, self.plugin_settings) {
+            if skip(&rel) {
                 continue;
             }
             let ft = e.file_type()?;
@@ -254,37 +238,11 @@ impl Walk<'_> {
     }
 }
 
-/// The same default ignore rules the plugin uses (plugin/src/core/ignore.ts).
-fn skip(rel: &str, plugin_settings: bool) -> bool {
-    if let Some((id, "data.json")) = rel
-        .strip_prefix(".obsidian/plugins/")
-        .and_then(|r| r.split_once('/'))
-    {
-        // BRAT's settings hold a GitHub token.
-        if !plugin_settings || id == "obsidian42-brat" {
-            return true;
-        }
-    }
+/// The same rules the plugin has (plugin/src/core/ignore.ts): nothing hidden,
+/// so no settings or plugins. (Folders are asked about before their files.)
+fn skip(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    if matches!(name, ".DS_Store" | "Thumbs.db" | ".git" | ".trash") || name.ends_with(".icloud") {
-        return true;
-    }
-    if rel.starts_with(".trash/") || rel == ".gitattributes" {
-        return true;
-    }
-    // Hidden folders other than .obsidian are not part of the vault.
-    if rel.starts_with('.') && !(rel == ".obsidian" || rel.starts_with(".obsidian/")) {
-        return true;
-    }
-    matches!(
-        rel,
-        ".obsidian/workspace.json"
-            | ".obsidian/workspace-mobile.json"
-            | ".obsidian/workspaces.json"
-            | ".obsidian/cache"
-            | ".obsidian/community-plugins.json"
-    ) || rel == ".obsidian/plugins/vaultsync"
-        || rel.starts_with(".obsidian/plugins/vaultsync/")
+    name.starts_with('.') || name == "Thumbs.db" || name.ends_with(".icloud")
 }
 
 fn file_dates(path: &Path) -> Result<FileDates> {
@@ -403,15 +361,10 @@ fn import(
     Ok(())
 }
 
-fn verify(
-    vault: &Vault,
-    rev: &str,
-    plugin_settings: bool,
-    local: BTreeMap<String, PathBuf>,
-) -> Result<()> {
+fn verify(vault: &Vault, rev: &str, local: BTreeMap<String, PathBuf>) -> Result<()> {
     let tmp = tempfile_dir()?;
     vault.export(rev, &tmp)?;
-    let server = vault_files(&tmp, plugin_settings, false)?;
+    let server = vault_files(&tmp, false)?;
     let mut bad = 0;
     for (rel, p) in &local {
         match server.get(rel) {
@@ -583,13 +536,29 @@ mod walk_tests {
     fn names_are_stored_as_obsidian_shows_them() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("shot 1\u{202f}PM.png"), "x").unwrap();
-        std::fs::create_dir(d.path().join(".obsidian")).unwrap();
-        for f in ["app.json", "community-plugins.json"] {
-            std::fs::write(d.path().join(".obsidian").join(f), "{}").unwrap();
-        }
-        let files = vault_files(d.path(), false, false).unwrap();
+        let files = vault_files(d.path(), false).unwrap();
         let names: Vec<_> = files.keys().map(String::as_str).collect();
-        assert_eq!(names, [".obsidian/app.json", "shot 1 PM.png"]);
+        assert_eq!(names, ["shot 1 PM.png"]);
+    }
+
+    #[test]
+    fn nothing_hidden_is_taken() {
+        let d = tempfile::tempdir().unwrap();
+        for f in [
+            ".obsidian/app.json",
+            ".obsidian-mobile/app.json",
+            ".obsidian/plugins/dataview/main.js",
+            ".trash/old.md",
+            "Notes/.DS_Store",
+            "Notes/.b.md.icloud",
+            "Notes/a.md",
+        ] {
+            let p = d.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        let files = vault_files(d.path(), false).unwrap();
+        assert_eq!(files.into_keys().collect::<Vec<_>>(), ["Notes/a.md"]);
     }
 
     #[test]
@@ -597,11 +566,11 @@ mod walk_tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a b.md"), "x").unwrap();
         std::os::unix::fs::symlink("/nowhere", d.path().join("link.md")).unwrap();
-        assert!(vault_files(d.path(), false, false).is_err());
-        assert_eq!(vault_files(d.path(), false, true).unwrap().len(), 1);
+        assert!(vault_files(d.path(), false).is_err());
+        assert_eq!(vault_files(d.path(), true).unwrap().len(), 1);
         // Another file to the disk, the same name to Obsidian.
         std::fs::write(d.path().join("A\u{a0}b.md"), "y").unwrap();
-        assert!(vault_files(d.path(), false, true).is_err());
+        assert!(vault_files(d.path(), true).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use clap::Parser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use vaultd::mirror::{self, MirrorConfig};
 use vaultd::server::{self, AppState, ServerConfig};
@@ -54,6 +54,7 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
+    check_writable(&args.data)?;
 
     let mut vault = if !Vault::is_initialized(&args.data) && args.init {
         tracing::info!(data = %args.data.display(), "creating a new vault repo");
@@ -104,6 +105,26 @@ async fn main() -> Result<()> {
     axum::serve(listener, server::router(state, &cfg))
         .with_graceful_shutdown(stop_signal())
         .await?;
+    Ok(())
+}
+
+/// Says what to do if the data folder belongs to someone else, such as root
+/// from when the image still ran as root.
+fn check_writable(data: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::create_dir_all(data).with_context(|| format!("creating {}", data.display()))?;
+    let probe = tempfile::NamedTempFile::new_in(data);
+    if let Err(e) = &probe {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            let owner = std::fs::metadata(data)?.uid();
+            bail!(
+                "can't write to {}: it belongs to user id {owner}. In Docker, vaultd runs as \
+                 user id 10001: run `chown -R 10001:10001` on the data folder (docs/INSTALL.md)",
+                data.display()
+            );
+        }
+    }
+    probe.with_context(|| format!("writing to {}", data.display()))?;
     Ok(())
 }
 

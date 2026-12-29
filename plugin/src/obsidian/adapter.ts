@@ -2,52 +2,20 @@
 
 import { requestUrl, TFile, TFolder, type App, type DataWriteOptions } from "obsidian";
 import type { HttpClient } from "../core/http";
-import { PLUGIN_ID } from "../core/ignore";
 import type { FileDates } from "../core/protocol";
 import { emptyState, type FileStat, type StateStore, type SyncState, type VaultFs } from "../core/types";
 
 /**
  * Notes and attachments go through the Vault API, so open editors, links
- * and the file explorer update right away on desktop and mobile. Files in
- * the settings folder (which the Vault API doesn't index) go through the
- * adapter.
+ * and the file explorer update right away on desktop and mobile.
  */
 export class ObsidianFs implements VaultFs {
-  constructor(
-    private app: App,
-    private syncConfigDir: boolean,
-  ) {}
-
-  private get cfg(): string {
-    return this.app.vault.configDir;
-  }
-
-  private inConfig(path: string): boolean {
-    return path === this.cfg || path.startsWith(this.cfg + "/");
-  }
+  constructor(private app: App) {}
 
   async list(): Promise<FileStat[]> {
-    const out: FileStat[] = this.app.vault
+    return this.app.vault
       .getFiles()
       .map((f) => ({ path: f.path, size: f.stat.size, mtime: f.stat.mtime, ctime: f.stat.ctime }));
-    if (this.syncConfigDir) await this.walk(this.cfg, out);
-    return out;
-  }
-
-  private async walk(dir: string, out: FileStat[]) {
-    const adapter = this.app.vault.adapter;
-    if (!(await adapter.exists(dir))) return;
-    const listing = await adapter.list(dir);
-    for (const f of listing.files) {
-      // Skip our own folder early; it holds the token and state.
-      if (f.startsWith(`${this.cfg}/plugins/${PLUGIN_ID}/`)) continue;
-      const st = await adapter.stat(f);
-      if (st?.type === "file") out.push({ path: f, size: st.size, mtime: st.mtime, ctime: st.ctime });
-    }
-    for (const d of listing.folders) {
-      if (d === `${this.cfg}/plugins/${PLUGIN_ID}`) continue;
-      await this.walk(d, out);
-    }
   }
 
   async read(path: string): Promise<ArrayBuffer> {
@@ -59,10 +27,6 @@ export class ObsidianFs implements VaultFs {
   private async ensureParent(path: string) {
     const parent = path.split("/").slice(0, -1).join("/");
     if (!parent) return;
-    if (this.inConfig(path)) {
-      if (!(await this.app.vault.adapter.exists(parent))) await this.app.vault.adapter.mkdir(parent);
-      return;
-    }
     const existing = this.app.vault.getAbstractFileByPath(parent);
     if (existing instanceof TFolder) return;
     try {
@@ -85,8 +49,7 @@ export class ObsidianFs implements VaultFs {
       if (await adapter.exists(path)) return null;
       const opts = options(dates);
       await this.dated(path, null, data, dates, async () => {
-        if (this.inConfig(path)) await adapter.writeBinary(path, data, opts);
-        else await this.app.vault.createBinary(path, data, opts); // (throws if it exists)
+        await this.app.vault.createBinary(path, data, opts); // (throws if it exists)
       });
     } else if (!(await this.replace(path, file instanceof TFile ? file : null, data, expect, dates))) {
       return null;
@@ -171,7 +134,7 @@ export class ObsidianFs implements VaultFs {
   private async removeEmptyParents(path: string) {
     const adapter = this.app.vault.adapter;
     let dir = path.split("/").slice(0, -1).join("/");
-    while (dir && dir !== this.cfg && dir !== `${this.cfg}/plugins`) {
+    while (dir) {
       if (!(await adapter.exists(dir))) break;
       const l = await adapter.list(dir);
       if (l.files.length || l.folders.length) break;

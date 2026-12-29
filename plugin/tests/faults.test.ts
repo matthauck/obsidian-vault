@@ -277,42 +277,57 @@ describe("files that can't be synced", () => {
 });
 
 describe("changing what is synced", () => {
-  const app = ".obsidian/app.json";
-  const data = ".obsidian/plugins/dataview/data.json";
-  const rules = (configDir: boolean, pluginSettings: boolean) => ({
-    isIgnored: makeIgnore(".obsidian", [], { configDir, pluginSettings }),
-    scope: `${configDir} ${pluginSettings}`,
+  const some = { isIgnored: makeIgnore(["Big/"]), scope: "some" };
+  const all = { isIgnored: makeIgnore(), scope: "all" };
+
+  it("leaving a folder out deletes nothing, and taking it back catches up", async () => {
+    for (const d of [phone, mac]) d.connect(server, all);
+    phone.fs.set("Big/a.md", "1\n");
+    await settle(phone, mac);
+    mac.connect(server, some);
+    await settle(mac, phone);
+    expect(phone.fs.get("Big/a.md")).toBe("1\n");
+    phone.fs.set("Big/a.md", "2\n");
+    phone.fs.set("Big/b.md", "b\n");
+    await settle(phone, mac);
+    expect(mac.fs.get("Big/a.md")).toBe("1\n");
+    mac.connect(server, all);
+    await settle(mac);
+    expect(mac.fs.get("Big/a.md")).toBe("2\n");
+    expect(mac.fs.get("Big/b.md")).toBe("b\n");
   });
 
-  it("turning the settings folder off deletes nothing, and back on catches up", async () => {
-    for (const d of [phone, mac]) d.connect(server, rules(true, false));
+  it("settings that were synced before stay on every device, and go their own way", async () => {
+    const app = ".obsidian/app.json";
+    for (const d of [phone, mac]) d.connect(server, { isIgnored: () => false, scope: "old" });
     phone.fs.set(app, "{}\n");
     await settle(phone, mac);
-    mac.connect(server, rules(false, false));
-    await settle(mac, phone);
-    expect(phone.fs.get(app)).toBe("{}\n");
-    phone.fs.set(app, '{"a":1}\n');
-    phone.fs.set(".obsidian/hotkeys.json", "{}\n");
+    for (const d of [phone, mac]) d.connect(server, all);
+    phone.fs.files.delete(app);
+    mac.fs.set(app, '{"a":1}\n');
     await settle(phone, mac);
-    expect(mac.fs.get(app)).toBe("{}\n");
-    mac.connect(server, rules(true, false));
-    await settle(mac);
+    expect(phone.fs.get(app)).toBeUndefined();
     expect(mac.fs.get(app)).toBe('{"a":1}\n');
-    expect(mac.fs.get(".obsidian/hotkeys.json")).toBe("{}\n");
   });
 
-  it("plugin settings go up only when asked, and reach a device that asks later", async () => {
-    phone.connect(server, rules(true, false));
-    mac.connect(server, rules(true, false));
-    phone.fs.set(data, '{"token":"x"}\n');
-    await settle(phone, mac);
-    expect(server.git("ls-tree", "-r", "--name-only", "main")).not.toContain("data.json");
-    phone.connect(server, rules(true, true));
-    await settle(phone, mac);
-    expect(mac.fs.get(data)).toBeUndefined();
-    mac.connect(server, rules(true, true));
+  it("a stolen token puts no plugin or setting on another device", async () => {
+    const main = ".obsidian/plugins/dataview/main.js";
+    // Someone with the phone's token can send anything: no rules at all.
+    phone.connect(server, { isIgnored: () => false, scope: "none" });
+    mac.connect(server, all);
+    mac.fs.set(main, "good\n");
     await settle(mac);
-    expect(mac.fs.get(data)).toBe('{"token":"x"}\n');
+    phone.fs.set(main, "evil\n");
+    phone.fs.set(".obsidian/Plugins/new/main.js", "evil\n");
+    phone.fs.set(".Obsidian/community-plugins.json", "evil\n");
+    phone.fs.set("a.md", "hi\n");
+    await settle(phone, mac);
+    expect(server.git("ls-tree", "-r", "--name-only", "main")).toContain(main);
+    expect([...mac.fs.files.keys()].sort()).toEqual([main, "a.md"]);
+    expect(mac.fs.get(main)).toBe("good\n");
+    phone.fs.files.delete(main);
+    await settle(phone, mac);
+    expect(mac.fs.get(main)).toBe("good\n");
   });
 });
 

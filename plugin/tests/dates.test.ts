@@ -27,12 +27,12 @@ const time = (d: ObsDevice, p: string) => Math.round(statSync(join(d.a.root, p))
 const stored = () => JSON.parse(readFileSync(join(s.dir, "data/state/dates.json"), "utf8"));
 
 it("a file keeps its date on the other device, also after edits and renames", async () => {
-  for (const [p, t] of [["a.md", "a\n"], ["F/pic.png", "\0pic"], [".obsidian/app.json", "{}\n"]]) {
+  for (const [p, t] of [["a.md", "a\n"], ["F/pic.png", "\0pic"], ["data.json", "{}\n"]]) {
     mac.u.set(p, t);
     setTime(mac, p, T);
   }
   await settle();
-  for (const p of ["a.md", "F/pic.png", ".obsidian/app.json"]) expect(time(phone, p)).toBe(T);
+  for (const p of ["a.md", "F/pic.png", "data.json"]) expect(time(phone, p)).toBe(T);
   phone.u.set("a.md", "a\nmore\n");
   setTime(phone, "a.md", T + 60_000);
   await settle();

@@ -60,6 +60,7 @@ it](#emptying-the-server) first. (`import` refuses otherwise.)
    docker exec vaultd mkdir /tmp/import
    docker cp Notes vaultd:/tmp/import/
    docker cp dates.tsv vaultd:/tmp/import/
+   docker exec -u root vaultd chown -R vaultd /tmp/import
    docker exec vaultd vaultctl import /tmp/import/Notes --dates /tmp/import/dates.tsv
    docker exec vaultd vaultctl verify /tmp/import/Notes
    docker exec vaultd rm -r /tmp/import
@@ -68,10 +69,9 @@ it](#emptying-the-server) first. (`import` refuses otherwise.)
    file matches.
 
 `import` may say that a name was changed: names are stored the way Obsidian
-shows them. Left out on purpose are the window layout, the trash, and other
-plugins' settings, as those often hold passwords. (To take the latter along,
-add `--plugin-settings` to both commands, and turn on "Sync other plugins'
-settings" on each device.)
+shows them. Hidden files and folders are left out on purpose: the trash, and
+`.obsidian` with the settings, themes and plugins, which each device keeps for
+itself.
 
 ## 3. Connect the devices
 
@@ -85,10 +85,11 @@ settings" on each device.)
    ```
 3. On the iPhone, look at a few notes and images. Sort the file list by
    modified time and then by created time, and see that the order is right.
-4. Turn on your other plugins on each device. Which ones are on isn't synced,
-   and neither are their settings, unless you chose that above. To carry
-   settings over by hand, copy `.obsidian/plugins/<name>/data.json` from the
-   backup.
+4. Set up your settings, themes and other plugins on each device, as they
+   aren't synced. On the Mac you can take the old ones along: close Obsidian
+   and copy what you want from the backup's `.obsidian` into the new vault's,
+   but not `community-plugins.json`, which would turn Vault Sync off. Then
+   turn those plugins on.
 
 ## 4. Try it for a week
 
@@ -137,7 +138,8 @@ In the server's folder. This keeps the old data under another name:
 
 ```bash
 docker compose down
-mv data "data-old-$(date +%F-%H%M)" && mkdir data
+sudo mv data "data-old-$(date +%F-%H%M)" && mkdir data
+sudo chown 10001:10001 data
 docker compose up -d
 ```
 

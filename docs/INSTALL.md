@@ -13,6 +13,7 @@ Put [docker-compose.yml](../docker-compose.yml) in a folder of its own, e.g.
 
 ```bash
 mkdir -p data secrets
+sudo chown -R 10001:10001 data secrets  # the user vaultd runs as
 docker compose up -d
 curl http://localhost:8384/healthz      # ok
 ```
@@ -22,7 +23,8 @@ instead; write the full paths for `./data` and `./secrets`.) The image is
 private, so log in once with `docker login ghcr.io` and a token that can read
 packages.
 
-The first start creates an empty vault in `data`.
+The first start creates an empty vault in `data`. vaultd doesn't run as root,
+so anything you put in these two folders yourself has to belong to 10001 too.
 
 ## 2. Point the reverse proxy at it
 
@@ -67,6 +69,10 @@ leave "Store in iCloud" off):
 2. In Vault Sync's settings enter the server URL and the device's token, and
    press Check.
 
+Only notes and attachments are synced. Settings, hotkeys, themes and plugins
+(`.obsidian`) stay on each device, so set those up on each. The server has no
+copy of them, so make sure the device's own backup does.
+
 The Mac's status bar shows "✓ Synced". Phones have no status bar: tap the
 sync button in the side ribbon instead. A note made on one device should be
 on the other within about a minute.
@@ -93,7 +99,9 @@ going to migrate a vault, do this at the end of that**; the guide says when.
 2. In the server's folder, make a key. Add `secrets/notes_deploy_key.pub` to
    that repo as a deploy key with write access:
    ```bash
-   ssh-keygen -t ecdsa -b 384 -N '' -C vaultd -f secrets/notes_deploy_key
+   sudo ssh-keygen -t ecdsa -b 384 -N '' -C vaultd -f secrets/notes_deploy_key
+   sudo chown -R 10001:10001 secrets
+   sudo cat secrets/notes_deploy_key.pub
    ```
 3. Uncomment the two `VAULTD_MIRROR_` lines in `docker-compose.yml` and run
    `docker compose up -d` again. Changes are pushed about a minute after they
@@ -109,6 +117,13 @@ going to migrate a vault, do this at the end of that**; the guide says when.
   copy beside the mirror.
 - **Updating:** `docker compose pull && docker compose up -d` for the server;
   BRAT offers updates of the plugin.
+- **If you installed before vaultd stopped running as root** (December 2026),
+  give it its folders once, with the next update:
+  ```bash
+  docker compose pull && docker compose down
+  sudo chown -R 10001:10001 data secrets
+  docker compose up -d
+  ```
 - **"⛔ Sync stopped":** a device tried to delete or empty many files at once.
   Look with `docker exec vaultd vaultctl quarantine list` and
   `… quarantine show <id>`, then `accept` or `reject` it.

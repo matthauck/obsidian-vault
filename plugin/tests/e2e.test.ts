@@ -87,18 +87,18 @@ describe("sync", () => {
     expect(phone.fs.get("today.md")).toBe("# Today\n\nplan from both\n\nend\n");
   });
 
-  it("keeps a copy beside a settings file changed on both", async () => {
-    phone.fs.set(".obsidian/app.json", '{"a":1}');
+  it("keeps a copy beside a canvas changed on both", async () => {
+    phone.fs.set("Board.canvas", '{"a":1}');
     await settle(phone, mac);
-    phone.fs.set(".obsidian/app.json", '{"a":2}');
-    mac.fs.set(".obsidian/app.json", '{"a":3}');
+    phone.fs.set("Board.canvas", '{"a":2}');
+    mac.fs.set("Board.canvas", '{"a":3}');
     await phone.sync();
     const r = await mac.sync();
     expect(r.conflicts).toHaveLength(1);
-    expect(r.conflicts[0]).toMatch(/^\.obsidian\/app \(conflict laptop .*\)\.json$/);
+    expect(r.conflicts[0]).toMatch(/^Board \(conflict laptop .*\)\.canvas$/);
     await phone.sync();
     for (const d of [phone, mac]) {
-      expect(d.fs.get(".obsidian/app.json")).toBe('{"a":2}');
+      expect(d.fs.get("Board.canvas")).toBe('{"a":2}');
       expect(d.fs.get(r.conflicts[0])).toBe('{"a":3}');
     }
   });
@@ -324,13 +324,14 @@ describe("sync", () => {
     expect(phone.fs.get("new.md")).toBe("title\n\nbody\nmore from mac\n");
   });
 
-  it("syncs the settings folder but not window layout or its own state", async () => {
+  it("syncs nothing hidden: no settings, plugins or trash", async () => {
+    phone.fs.set("a.md", "a\n");
     phone.fs.set(".obsidian/app.json", '{"x":1}');
     phone.fs.set(".obsidian/workspace-mobile.json", "{}");
     phone.fs.set(".obsidian/plugins/vaultsync/data.json", '{"token":"secret"}');
     phone.fs.set(".trash/old.md", "old");
     await phone.sync();
-    expect(serverFiles()).toEqual([".obsidian/app.json"]);
+    expect(serverFiles()).toEqual(["a.md"]);
   });
 
   it("starts over safely after the server repo is replaced", async () => {

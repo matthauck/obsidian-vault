@@ -47,6 +47,19 @@ jobs:
           docker run -d --name vaultd-ci -p 8384:8384 vaultd-ci
           curl --retry 10 --retry-all-errors --retry-delay 1 -fsS http://localhost:8384/healthz
           docker exec vaultd-ci vaultctl status
+          test "$(docker exec vaultd-ci id -u)" = 10001
+          # ssh, for the mirror, refuses to run for a user without a name.
+          docker exec vaultd-ci sh -c 'ssh -o BatchMode=yes -o ConnectTimeout=1 127.0.0.1 2>&1 | grep -q "Connection refused"'
           docker stop vaultd-ci
           docker logs vaultd-ci
           test "$(docker inspect -f '{{.State.ExitCode}}' vaultd-ci)" = 0
+      - name: It says what to do about a data folder of root's
+        run: |
+          mkdir data-root && sudo chown root:root data-root
+          if docker run --rm -v "$PWD/data-root:/data" vaultd-ci > out.txt 2>&1; then exit 1; fi
+          cat out.txt
+          grep -q 'chown -R 10001:10001' out.txt
+          sudo chown -R 10001:10001 data-root
+          docker run -d --name vaultd-own -v "$PWD/data-root:/data" vaultd-ci
+          docker exec vaultd-own sh -c 'for i in 1 2 3 4 5; do vaultctl status && exit; sleep 1; done; exit 1'
+          docker rm -f vaultd-own

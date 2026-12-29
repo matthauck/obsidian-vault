@@ -24,9 +24,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /build/target/release/vaultd /build/target/release/vaultctl /usr/local/bin/
 
+# Not root, so that a bug in vaultd or git can do less. The user needs a name
+# and a home, or ssh refuses to run for the mirror. The data folder has to
+# belong to this id (docs/INSTALL.md).
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin vaultd \
+    && install -d -o vaultd -g vaultd /data
+
 ENV VAULTD_DATA=/data \
     VAULTD_LISTEN=0.0.0.0:8384
 VOLUME /data
 EXPOSE 8384
+USER vaultd
 
 ENTRYPOINT ["vaultd"]

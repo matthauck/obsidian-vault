@@ -10,7 +10,7 @@ export class ObsDevice {
   connect(server: Server) {
     this.net = new FlakyTransport(new HttpTransport(server.url, this.token, fetchClient()));
     this.store.dead = false; this.a.hooks.afterWrite = undefined;
-    this.engine = new SyncEngine(new ObsidianFs(this.a.app as any, true), this.net, this.store, { isIgnored: makeIgnore(".obsidian"), log: (m) => this.log.push(m) });
+    this.engine = new SyncEngine(new ObsidianFs(this.a.app as any), this.net, this.store, { isIgnored: makeIgnore(), log: (m) => this.log.push(m) });
   }
   /** The app is killed right after its nth write from now. */
   killAfterWrite(n = 0) { this.a.hooks.afterWrite = () => { if (n-- <= 0) { die(this); throw new Error("killed"); } }; }

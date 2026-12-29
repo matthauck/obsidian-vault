@@ -82,7 +82,7 @@ edit, and every 60 seconds while Obsidian is open.
 | Same lines changed in a note (`.md`, `.txt`) | Both versions inside the note between git-style markers, each labelled with its device | `marked` |
 | No common base (both created the note, or a device started over), and one version has every line of the other | The fuller version | `merged` |
 | No common base, and they differ | The whole of both versions between markers | `marked` |
-| Same lines changed in any other text file (settings JSON, canvases) | Server's version stays; the device's is saved beside it as `Name (conflict <device> <yyyy-mm-dd hhmm>).json` | `conflict` + `conflict_copy` |
+| Same lines changed in any other text file (JSON, canvases) | Server's version stays; the device's is saved beside it as `Name (conflict <device> <yyyy-mm-dd hhmm>).json` | `conflict` + `conflict_copy` |
 | Attachment, other binary or Excalidraw drawing changed on both | No merge; both kept as above | `conflict` |
 | Edited here, deleted elsewhere | The edit wins; the file comes back | `applied` |
 | Deleted here, edited elsewhere | The edit stays; the device downloads it again | `kept` |
@@ -105,7 +105,7 @@ plan from mac
 
 The first label is the device whose version reached the server first.
 Search the vault for `<<<<<<<` to find unresolved ones; resolving one is an
-ordinary edit. Markers are never written into settings files, canvases or
+ordinary edit. Markers are never written into JSON files, canvases or
 attachments, because they would break them. Every push is a commit, so any
 merge can be undone from history.
 
@@ -157,7 +157,7 @@ sets them on what it downloads. They are only for show, such as sorting:
 
 ## Storage
 
-- Notes and settings are ordinary git blobs.
+- Notes and other text files are ordinary git blobs.
 - Attachments (png, jpg, jpeg, gif, webp, heic, heif, tif, tiff, bmp, pdf,
   mp3, m4a, wav, ogg, flac, mp4, mov, webm, zip, gz, 7z, aac, ai, aiff, avi,
   avif, bz2, dmg, doc, docx, epub, ico, jxl, key, m4v, mkv, mobi, mpg,
@@ -176,14 +176,17 @@ sets them on what it downloads. They are only for show, such as sorting:
 
 ## Not synced
 
-Hidden files and folders except the settings folder; `workspace*.json` and
-`cache` in the settings folder; the plugin's own folder (it holds the
-device token and state); other plugins' `data.json`, which often holds
-tokens, unless "Sync other plugins' settings" is on (BRAT's never is);
-`community-plugins.json`, the list of plugins that are switched on (syncing it
-could switch Vault Sync itself off on another device, so turn plugins on per
-device); `.trash`; `.DS_Store`; iCloud placeholders; plus
-anything in the plugin's "Leave out" setting.
+Everything hidden, that is, in a file or folder whose name starts with a dot:
+the settings folder (`.obsidian`) with its themes and plugins, `.trash`,
+`.DS_Store`; also `Thumbs.db`, iCloud placeholders, and anything in the
+plugin's "Leave out" setting.
+
+Settings stay out because plugins are code: if they were synced, whoever has
+one device's token could run code on the others. A device applies these rules
+to what it takes from the server as well as to what it sends. The server
+doesn't enforce them, so hidden files that an older version synced stay
+there, and devices take no notice. This doesn't cover plugins that run code
+found in notes, such as Dataview's JavaScript queries.
 
 ## Known limits
 

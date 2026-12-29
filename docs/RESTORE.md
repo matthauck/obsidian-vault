@@ -49,9 +49,10 @@ Rebuild the data directory from the GitHub mirror:
 ```bash
 mkdir -p data && git clone --bare git@github.com:you/notes.git data/repo.git
 git --git-dir data/repo.git lfs fetch --all
+sudo chown -R 10001:10001 data   # the user vaultd runs as
 ```
 
-This needs git-lfs on the machine you run it on. Both commands have to
+This needs git-lfs on the machine you run it on. All commands have to
 succeed. Then start vaultd on it and check that everything is there before
 any device connects:
 

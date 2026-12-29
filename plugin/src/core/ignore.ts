@@ -1,10 +1,5 @@
-// Which paths are never synced. The same defaults are in vaultctl's import
+// Which paths are never synced. vaultctl's import has the same rules
 // (crates/vaultctl/src/main.rs, fn skip).
-
-export const PLUGIN_ID = "vaultsync";
-
-/** Its settings hold a GitHub token, so they never leave the device. */
-const BRAT_ID = "obsidian42-brat";
 
 /** The one spelling of a path the server stores, which is also how Obsidian
  *  shows it. Mirrors `canonical` in crates/vaultd-core/src/paths.rs. */
@@ -22,51 +17,26 @@ export function invalidPath(path: string): string | null {
   return null;
 }
 
+/** Letters that some disks leave out of a name. */
+const INVISIBLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
 function isGitName(part: string): boolean {
-  const seen = part.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, "");
+  const seen = part.replace(INVISIBLE, "");
   return /^(\.git|git~1)$/i.test(seen.split(":")[0].replace(/[ .]+$/, ""));
 }
 
-export interface IgnoreOptions {
-  /** Sync the settings folder at all. */
-  configDir?: boolean;
-  /** Sync other plugins' data.json. */
-  pluginSettings?: boolean;
-}
-
-export function makeIgnore(configDir: string, extra: string[] = [], opts: IgnoreOptions = {}): (path: string) => boolean {
-  const { configDir: syncConfig = true, pluginSettings = false } = opts;
-  const cfg = configDir.replace(/\/+$/, "");
-  const perDevice = new Set([
-    `${cfg}/workspace.json`,
-    `${cfg}/workspace-mobile.json`,
-    `${cfg}/workspaces.json`,
-    // Which plugins are on. Another device's list could turn this one off.
-    `${cfg}/community-plugins.json`,
-  ]);
+/**
+ * Nothing hidden is synced, so no settings, themes or plugins either: with
+ * those, whoever has one device's token could run code on the others. The
+ * rules hold for what a device sends and for what it takes from the server.
+ */
+export function makeIgnore(extra: string[] = []): (path: string) => boolean {
   const extraRes = extra.map((p) => p.trim()).filter((p) => p && !p.startsWith("#")).map(globToRegExp);
-
   return (path: string): boolean => {
-    const parts = path.split("/");
+    const parts = path.replace(INVISIBLE, "").split("/");
+    if (parts.some((p) => p.startsWith("."))) return true;
     const name = parts[parts.length - 1];
-    if (name === ".DS_Store" || name === "Thumbs.db" || name.endsWith(".icloud")) return true;
-    if (path === ".gitattributes") return true; // managed by the server
-    // Hidden files and folders are not part of the vault, except the
-    // settings folder.
-    for (let i = 0; i < parts.length; i++) {
-      if (parts[i].startsWith(".") && !(i === 0 && parts[0] === cfg && parts.length > 1)) return true;
-    }
-    // (Must be ignored, not just unlisted: files that vanish from the listing
-    // would be sent as deletes.)
-    if (!syncConfig && path.startsWith(`${cfg}/`)) return true;
-    if (perDevice.has(path)) return true;
-    if (path.startsWith(`${cfg}/cache/`) || path === `${cfg}/cache`) return true;
-    // This plugin's own folder holds the device token and sync state.
-    if (path.startsWith(`${cfg}/plugins/${PLUGIN_ID}/`)) return true;
-    // Other plugins keep their settings, often with tokens, in data.json.
-    const own = path.startsWith(`${cfg}/plugins/`) ? parts.slice(cfg.split("/").length + 1) : [];
-    if (own.length === 2 && own[1] === "data.json" && (!pluginSettings || own[0] === BRAT_ID)) return true;
-    return extraRes.some((re) => re.test(path));
+    return name === "Thumbs.db" || name.endsWith(".icloud") || extraRes.some((re) => re.test(path));
   };
 }
 

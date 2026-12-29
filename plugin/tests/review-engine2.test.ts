@@ -47,4 +47,4 @@ it("N8 device removed and re-added keeps syncing", async () => {
   const [a, b] = await pair({ "n.md": "1\n" }); a.fs.set("n.md", "1\n2\n"); a.net.loseNext("push", "after"); await expect(a.sync()).rejects.toThrow();
   s.ctl("device", "remove", "iPhone"); (a as any).token = s.addDevice("iPhone"); a.connect(s); await a.sync(); await b.sync(); expect(b.fs.get("n.md")).toBe("1\n2\n");
 });
-it("N9 settings clash: a third device ends up the same", async () => { const [a, b] = await pair({ ".obsidian/app.json": '{"a":1}' }); a.fs.set(".obsidian/app.json", '{"a":2}'); b.fs.set(".obsidian/app.json", '{"a":3}'); await a.sync(); await b.sync(); await a.sync(); expect(a.fs.snapshot()).toEqual(b.fs.snapshot()); });
+it("N9 canvas clash: a third device ends up the same", async () => { const [a, b] = await pair({ "b.canvas": '{"a":1}' }); a.fs.set("b.canvas", '{"a":2}'); b.fs.set("b.canvas", '{"a":3}'); await a.sync(); await b.sync(); await a.sync(); expect(a.fs.snapshot()).toEqual(b.fs.snapshot()); });
